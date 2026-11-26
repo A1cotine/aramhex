@@ -24,6 +24,9 @@
                 三选一标签照常画（从别的程序点进来的不算）；在详情里打字时快捷键不生效。关掉退回 1.1.9
                 overlay_hotkey（1.2.0，没写 = 关）设置页「详情快捷键」和快捷键本身。默认不显示、不注册，只用鼠标移到浮窗位置唤出，
                 设置页「浮窗位置」下面写明；打开退回 1.1.9（玩家设过的键还在设置文件里，打开后照常生效）
+                crash_log（默认开）启用原生崩溃记录（faulthandler 写入 crash.log）；关掉则不启用
+                full_row_filter（默认开）整块检测后先按海克斯标题所在行过滤再逐框识别，减少全屏文字干扰；关掉退回识别全部检测框
+                narrow_det_guard（默认开）窄长图整块检测防缩图失真保护，避免长边压得过小导致漏字；关掉退回默认缩放策略
     update      检查频率和分批推送（1.1.0 起）：
                   check_minutes   多久查一次云控和新版本（默认 180，30–1440）；启动时、手动「检查更新」照常查
                   data_minutes    多久查一次统计数据（默认 360，60–1440）
@@ -115,12 +118,23 @@ class _UpdateSession(requests.Session):
             prepared_request.headers.pop(_INSTALL_ID_HEADER, None)
 
 
+_update_tls = threading.local()
+
+
+def _get_update_session() -> _UpdateSession:
+    """线程局部更新会话：保留流式响应的连接池可用性，并在跨源跳转时剥离匿名编号。"""
+    sess = getattr(_update_tls, "session", None)
+    if sess is None:
+        sess = _UpdateSession()
+        _update_tls.session = sess
+    return sess
+
+
 def get_update(url: str, *, headers: dict | None = None, **kwargs) -> requests.Response:
     """发更新请求，跨源跳转时移除匿名编号。"""
     request_headers = update_headers(url, **(headers or {}))
     if _INSTALL_ID_HEADER in request_headers:
-        with _UpdateSession() as session:
-            return session.get(url, headers=request_headers, **kwargs)
+        return _get_update_session().get(url, headers=request_headers, **kwargs)
     return requests.get(url, headers=request_headers, **kwargs)
 
 

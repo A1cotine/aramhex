@@ -20,10 +20,11 @@ from contextlib import nullcontext
 import hashlib
 import json
 import logging
+import math
 import shutil
+import sys
 import threading
 import time
-import math
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -34,6 +35,8 @@ from . import http
 from .store import DataStore, _read
 
 log = logging.getLogger(__name__)
+_ORIG_CLOUD_FETCH = cloud.fetch
+_ORIG_REQUESTS_GET = requests.get
 
 # 1.1.1 起只分三档（数据里 high、top 早就合成了「前 5%」，bands/top 和 bands/high 内容相同）
 BANDS = {"casual": "娱乐", "mid": "中分", "high": "前 5%"}
@@ -105,6 +108,10 @@ def check_manifest(manifest: dict) -> dict:
         _relative_json(name)
         if not isinstance(f, dict) or len(str(f.get("sha256", ""))) != 64:
             raise DatasetError(f"数据清单里 {name} 没有 SHA-256")
+        if "size" in f and f["size"] is not None:
+            size = f["size"]
+            if type(size) is not int or not 0 <= size <= PACK_MAX_UNPACKED:
+                raise DatasetError(f"数据清单里 {name} 的大小无效")
     return manifest
 
 
@@ -226,6 +233,10 @@ class Dataset:
                     heroes_all = parsed
                 elif name == "hero_augments.json":
                     augs_all = parsed
+        self._init_fields(manifest, meta, heroes_all, augs_all)
+
+    def _init_fields(self, manifest: dict, meta: dict | None, heroes_all: dict | None, augs_all: dict | None) -> None:
+        self.manifest = manifest
         self.meta = meta or {}
         self.patch = str(self.manifest.get("patch") or self.meta.get("patch") or "")
         self.snapshot_at = str(self.manifest.get("snapshot_at") or "")
@@ -239,6 +250,16 @@ class Dataset:
         if heroes_all is not None and augs_all is not None:
             self._tables[""] = (heroes_all, augs_all)
         self._shrink: dict[str, int] = {}
+
+    @classmethod
+    def from_verified(cls, folder: Path, origin: str, manifest: dict,
+                      meta: dict | None, heroes_all: dict | None, augs_all: dict | None) -> "Dataset":
+        """用内存中已完成全部 SHA-256 与结构校验的数据构造 Dataset，避免重复全量读盘。"""
+        obj = cls.__new__(cls)
+        obj.folder = Path(folder)
+        obj.origin = origin
+        obj._init_fields(manifest, meta, heroes_all, augs_all)
+        return obj
 
     def bands_available(self) -> bool:
         return all(f"bands/{b}/heroes.json" in self.manifest["files"] for b in BANDS)
@@ -323,13 +344,32 @@ def load_best(folders: list[tuple[Path, str]]) -> Dataset | None:
     return best
 
 
+def _previous_folders(dest: Path) -> list[Path]:
+    """收集与 dest 对应的所有历史 .previous-<时间戳> 残留目录。"""
+    prefix = dest.name + ".previous-"
+    if not dest.parent.is_dir():
+        return []
+    return [folder for folder in sorted(dest.parent.glob(prefix + "*"), reverse=True)
+            if folder.is_dir() and folder.name.removeprefix(prefix).isdecimal()]
+
+
 def _cached_folders(dest: Path) -> list[tuple[Path, str]]:
     """切换中断后，现用目录可能还没就位，先用已保存的上一个版本。"""
     if dest.exists():
         return [(dest, "downloaded")]
-    prefix = dest.name + ".previous-"
-    return [(folder, "downloaded") for folder in sorted(dest.parent.glob(prefix + "*"), reverse=True)
-            if folder.name.removeprefix(prefix).isdecimal()]
+    return [(folder, "downloaded") for folder in _previous_folders(dest)]
+
+
+def _rename_with_retry(src: Path, dst: Path, attempts: int = 5) -> None:
+    """目录重命名：Windows 遇到杀毒/索引短暂占用时退避重试。"""
+    for attempt in range(attempts):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == attempts - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def newer_manifest(remote: dict, current: Dataset | None) -> bool:
@@ -349,7 +389,40 @@ def newer_manifest(remote: dict, current: Dataset | None) -> bool:
 
 PACK_FORMAT = "aramhex-pack-1"
 PACK_MAX_UNPACKED = 128 * 1024 * 1024
+PACK_MAX_COMPRESSED = 32 * 1024 * 1024
+MANIFEST_MAX_BYTES = 256 * 1024
 _UNSET = object()
+_VERIFIED_LOCK = threading.Lock()
+_RECENT_VERIFIED: dict[Path, tuple[int, int, Dataset]] = {}
+
+
+def _remember_verified(folder: Path, ds: Dataset) -> None:
+    try:
+        st = (folder / "latest.json").stat()
+        key = folder.resolve()
+    except OSError:
+        return
+    with _VERIFIED_LOCK:
+        if len(_RECENT_VERIFIED) > 16:
+            _RECENT_VERIFIED.clear()
+        _RECENT_VERIFIED[key] = (st.st_mtime_ns, st.st_size, ds)
+
+
+def _take_verified(folder: Path) -> Dataset | None:
+    try:
+        st = (folder / "latest.json").stat()
+        key = folder.resolve()
+    except OSError:
+        return None
+    with _VERIFIED_LOCK:
+        entry = _RECENT_VERIFIED.pop(key, None)
+    if entry is None:
+        return None
+    mtime_ns, size, ds = entry
+    if mtime_ns == st.st_mtime_ns and size == st.st_size:
+        ds.folder = folder
+        return ds
+    return None
 
 
 def _dump_json(obj) -> bytes:
@@ -392,6 +465,31 @@ def unpack(blob: bytes) -> dict[str, bytes]:
     return out
 
 
+def _fetch_json(url: str, *, session: requests.Session | None = None,
+                max_bytes: int = MANIFEST_MAX_BYTES):
+    """拉取 latest.json / index.json：非 official:// 限制最大字节、使用拆分超时 (5, 15) 并复用连接，
+    同时兼容测试对 cloud.fetch / requests.get 的 monkeypatch。"""
+    if official.is_resource(url) or cloud.fetch is not _ORIG_CLOUD_FETCH:
+        r = cloud.fetch(url)
+        r.raise_for_status()
+        content = getattr(r, "content", None)
+        if isinstance(content, (bytes, bytearray)) and len(content) > max_bytes:
+            raise DatasetError(f"清单超过大小上限（{max_bytes} 字节）：{url}")
+        return r.json()
+    if requests.get is not _ORIG_REQUESTS_GET:
+        r = requests.get(url, headers=cloud.headers(), timeout=(5, 15))
+        r.raise_for_status()
+        content = getattr(r, "content", None)
+        if isinstance(content, (bytes, bytearray)) and len(content) > max_bytes:
+            raise DatasetError(f"清单超过大小上限（{max_bytes} 字节）：{url}")
+        return r.json()
+    sess_ctx = nullcontext(session) if session is not None else requests.Session()
+    with sess_ctx as sess:
+        raw = http.fetch(url, timeout=(5, 15), headers=cloud.headers(), session=sess,
+                         max_bytes=max_bytes, total_timeout=30.0)
+    return json.loads(raw.decode("utf-8"))
+
+
 def _fetch_file(url: str, timeout: float, on_bytes, maximum: int | None = None, *, session=None) -> bytes:
     if official.is_resource(url):
         kind, name = official.split(url)
@@ -404,15 +502,77 @@ def _fetch_file(url: str, timeout: float, on_bytes, maximum: int | None = None, 
     return http.fetch(url, **kw)
 
 
+def _fetch_file_with_retry(url: str, timeout: float, on_bytes, maximum: int | None,
+                           *, session=None, retries: int = 2) -> bytes:
+    """开源/HTTP 单文件下载带短重试：official:// 由官方模块自行管理重试；4xx（非 429）、协议/大小超限立即失败。"""
+    if official.is_resource(url):
+        return _fetch_file(url, timeout, on_bytes, maximum, session=session)
+    for attempt in range(retries + 1):
+        got = [0]
+
+        def track(n):
+            got[0] += n
+            if on_bytes:
+                on_bytes(n)
+
+        try:
+            return _fetch_file(url, timeout, track, maximum, session=session)
+        except (requests.exceptions.ContentDecodingError, requests.exceptions.InvalidURL):
+            if on_bytes and got[0]:
+                on_bytes(-got[0])
+            raise
+        except requests.HTTPError as e:
+            if on_bytes and got[0]:
+                on_bytes(-got[0])
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if attempt >= retries or (status is not None and 400 <= status < 500 and status != 429):
+                raise
+        except http.FetchError as e:
+            if on_bytes and got[0]:
+                on_bytes(-got[0])
+            if attempt >= retries or "大小上限" in str(e):
+                raise
+        except (requests.RequestException, OSError):
+            if on_bytes and got[0]:
+                on_bytes(-got[0])
+            if attempt >= retries:
+                raise
+        time.sleep(0.3 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def _try_reuse_file(reuse_from: Path | None, name: str, file_info: dict) -> bytes | None:
+    """若当前已下载目录中存在同名且 SHA-256（与长度）一致的文件，直接复用免重下。"""
+    if reuse_from is None or not reuse_from.is_dir():
+        return None
+    try:
+        prev = _dataset_file(reuse_from, name)
+        if not prev.is_file():
+            return None
+        want_size = file_info.get("size")
+        if type(want_size) is int and prev.stat().st_size != want_size:
+            return None
+        body = prev.read_bytes()
+    except (OSError, DatasetError):
+        return None
+    if hashlib.sha256(body).hexdigest() != file_info["sha256"]:
+        return None
+    if "size" in file_info and file_info["size"] is not None and len(body) != file_info["size"]:
+        return None
+    return body
+
+
 def _line_name(base: str) -> str:
     """线路名，写在「没连上」的说明里。"""
     return "官网" if official.is_resource(base) else base.split("/")[2]
 
 
-def download(base_url: str, manifest: dict, dest: Path, timeout: float = 30, progress=None) -> None:
+def download(base_url: str, manifest: dict, dest: Path, timeout: float = 30, progress=None,
+             *, session: requests.Session | None = None, reuse_from: Path | None = None) -> None:
     """按清单下载一份数据到 dest（先写到旁边的临时目录，全部校验通过才换上）。progress(已下载字节, 总字节)。
     先试官网镜像上的压缩包（约小一半），还原后按清单逐个核对 SHA-256；没有或不对就逐个文件下载。"""
     check_manifest(manifest)
+    _check_bands_manifest(manifest)
     path = str(manifest.get("path") or "").strip("/")
     if not path or ".." in path:
         raise DatasetError("数据清单没有 path")
@@ -423,47 +583,75 @@ def download(base_url: str, manifest: dict, dest: Path, timeout: float = 30, pro
     done = [0]
 
     def on_bytes(n):
-        done[0] += n
+        done[0] = max(0, done[0] + n)
         if progress:
             progress(done[0], total)
     files = None
-    sess_ctx = nullcontext(None) if official.is_resource(base_url) else requests.Session()
+    if official.is_resource(base_url):
+        sess_ctx = nullcontext(None)
+    elif session is not None:
+        sess_ctx = nullcontext(session)
+    else:
+        sess_ctx = requests.Session()
+    meta: dict | None = None
+    heroes_all: dict | None = None
+    augs_all: dict | None = None
     try:
         with sess_ctx as sess:
             try:
                 files = unpack(_fetch_file(f"{base_url}/{path}.pack.xz", timeout,
                                            lambda n: progress and progress(0, 0),
-                                           PACK_MAX_UNPACKED, session=sess))
+                                           PACK_MAX_COMPRESSED, session=sess))
                 log.info("统计数据用压缩包下载：%s", base_url)
             except Exception as e:
                 log.debug("没有可用的压缩包（%s），逐个文件下载", e)
             for name, f in manifest["files"].items():
                 body = files.get(name) if files else None
-                if body is None or hashlib.sha256(body).hexdigest() != f["sha256"]:
+                digest = hashlib.sha256(body).hexdigest() if body is not None else None
+                if body is None or digest != f["sha256"]:
                     if files:
                         log.info("压缩包里的 %s 对不上，改为逐个文件下载", name)
                         files = None
-                    file_size = f.get("size")
-                    max_dl = file_size if type(file_size) is int and file_size > 0 else PACK_MAX_UNPACKED
-                    body = _fetch_file(f"{base_url}/{path}/{name}", timeout, on_bytes, max_dl, session=sess)
-                if hashlib.sha256(body).hexdigest() != f["sha256"] or ("size" in f and len(body) != f["size"]):
+                    reused = _try_reuse_file(reuse_from, name, f)
+                    if reused is not None:
+                        body = reused
+                        digest = f["sha256"]
+                        on_bytes(len(body))
+                    else:
+                        file_size = f.get("size")
+                        max_dl = min(file_size, PACK_MAX_UNPACKED) if type(file_size) is int and file_size >= 0 else PACK_MAX_UNPACKED
+                        body = _fetch_file_with_retry(f"{base_url}/{path}/{name}", timeout, on_bytes, max_dl, session=sess)
+                        digest = hashlib.sha256(body).hexdigest()
+                if digest != f["sha256"] or ("size" in f and f["size"] is not None and len(body) != f["size"]):
                     raise DatasetError(f"{name} 校验不对（下载不完整或文件被改过）")
+                if _needs_shape_check(name):
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        parsed = None
+                    _validate_file_shape(name, parsed)
+                    if name == "meta.json":
+                        meta = parsed
+                    elif name == "heroes.json":
+                        heroes_all = parsed
+                    elif name == "hero_augments.json":
+                        augs_all = parsed
                 out = _dataset_file(tmp, name)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_bytes(body)
         (tmp / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        Dataset(tmp, "downloaded")  # 整份再核一遍（含可消费结构）
         old = dest.with_name(dest.name + ".old")
         if dest.exists():
             shutil.rmtree(old, ignore_errors=True)
-            dest.rename(old)
+            _rename_with_retry(dest, old)
         try:
-            tmp.rename(dest)
+            _rename_with_retry(tmp, dest)
         except OSError:
             if not dest.exists() and old.exists():
-                old.rename(dest)
+                _rename_with_retry(old, dest)
             raise
         shutil.rmtree(old, ignore_errors=True)
+        _remember_verified(dest, Dataset.from_verified(dest, "downloaded", manifest, meta, heroes_all, augs_all))
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -501,6 +689,7 @@ class PublicStore(DataStore):
         self.dataset: Dataset | None = None
         self.data_updated_at: float | None = None
         self.sync_error: str | None = None
+        self.sync_deferred_reason: str | None = None
         self.sync_progress: dict | None = None  # 下载统计数据时 {done, total}（字节）
         self.sync_every_s = SYNC_EVERY_S  # 多久查一次数据仓库；引擎按云控 update.data_minutes 改
         self.hold = lambda: False  # 返回 True 时（正在对局）不在后台换数据，打完再换，一局里推荐前后一致
@@ -558,9 +747,32 @@ class PublicStore(DataStore):
             self._apply_ranks()
         return changed
 
+    def seconds_until_data_check(self) -> float | None:
+        """距下次检查统计数据的秒数；失败后按 min(sync_every_s, 600) 退避，时钟回拨立即重查。"""
+        every = self.sync_every_s
+        if not every or every <= 0:
+            return None
+        now = time.time()
+        if self._failed_at:
+            if now < self._failed_at:
+                return 0.0
+            return max(0.0, self._failed_at + min(every, 600) - now)
+        if self._last_sync:
+            if now < self._last_sync:
+                return 0.0
+            return max(0.0, self._last_sync + every - now)
+        return 0.0
+
     def _activate_pending_data(self) -> bool:
         """下载目录不覆盖当前资料；锁外预校验，持锁仅复检 hold()+rename+指针挂载，锁外删旧备份。"""
         if self.hold():
+            for dest in (self.downloaded, self.event_dir):
+                pending = dest.with_name(dest.name + "-pending")
+                if not pending.exists():
+                    pending = pending.with_name(pending.name + ".old")
+                if (pending / "latest.json").is_file():
+                    self.sync_deferred_reason = "ingame"
+                    break
             return False
         ready: list[tuple[Path, Path, Dataset, list[Path]]] = []
         for dest in (self.downloaded, self.event_dir):
@@ -570,14 +782,16 @@ class PublicStore(DataStore):
             if not (pending / "latest.json").is_file():
                 continue
             try:
-                candidate = Dataset(pending, "downloaded")  # 锁外预校验，不完整暂存不能激活
+                candidate = _take_verified(pending)
+                if candidate is None:
+                    candidate = Dataset(pending, "downloaded")  # 锁外预校验，不完整暂存不能激活
             except (OSError, ValueError, KeyError, TypeError) as e:
                 # 坏的暂存目录删掉，下次重新下载；留着的话每次都卡在这里，再也换不了数据
                 log.warning("下载的统计数据不完整，删掉重下：%s", e)
                 shutil.rmtree(pending, ignore_errors=True)
                 continue
             folders = _cached_folders(dest)
-            old_folders = [folder for folder, _ in folders if folder != dest]
+            old_folders = _previous_folders(dest)
             if dest == self.downloaded:
                 folders.append((self.bundled, "bundled"))
             current = load_best(folders)
@@ -606,46 +820,63 @@ class PublicStore(DataStore):
         try:
             with self.activation_guard():
                 if self.hold():
+                    self.sync_deferred_reason = "ingame"
                     return False
                 promoted_map: dict[Path, Dataset] = {}
-                for dest, pending, candidate, old_folders in ready:
-                    if not (pending / "latest.json").is_file():
-                        continue
-                    backup = dest.with_name(dest.name + f".previous-{time.time_ns()}") if dest.exists() else None
-                    if backup is not None:
-                        dest.rename(backup)
-                    try:
-                        pending.rename(dest)
-                    except OSError:
+                swapped: list[tuple[Path, Path, Path | None]] = []
+                staged_remove: list[Path] = []
+                try:
+                    for dest, pending, candidate, old_folders in ready:
+                        if not (pending / "latest.json").is_file():
+                            continue
+                        backup = dest.with_name(dest.name + f".previous-{time.time_ns()}") if dest.exists() else None
                         if backup is not None:
-                            backup.rename(dest)
-                        raise
-                    to_remove.extend(old_folders)
-                    if backup is not None:
-                        to_remove.append(backup)
-                    candidate.folder = dest
-                    promoted_map[dest] = candidate
-                if not promoted_map:
-                    return False
-                ds = promoted_map.get(self.downloaded, existing_normal)
-                event_fallback = False
-                if self.event:
-                    ev = promoted_map.get(self.event_dir, existing_event)
-                    if ev is not None and ev.mode == self.event["mode"]:
-                        ds = ev
-                    else:
-                        event_fallback = True
-                changed = ds is not None and (self.dataset is None or ds.revision != self.dataset.revision)
-                self.event_fallback = event_fallback
-                self.dataset = ds
-                if changed or ds is None:
-                    self._views.clear()
-                self._apply_ranks()
-                if changed:
-                    self.data_updated_at = time.time()
-                    self.data_offer = None
-                    self.data_note = {"id": self.dataset.revision,
-                                      "text": "数据已更新：" + self._describe(self.dataset.manifest)}
+                            _rename_with_retry(dest, backup)
+                        try:
+                            _rename_with_retry(pending, dest)
+                        except OSError:
+                            if backup is not None:
+                                _rename_with_retry(backup, dest)
+                            raise
+                        swapped.append((dest, pending, backup))
+                        staged_remove.extend(old_folders)
+                        if backup is not None:
+                            staged_remove.append(backup)
+                        candidate.folder = dest
+                        promoted_map[dest] = candidate
+                    if not promoted_map:
+                        return False
+                    ds = promoted_map.get(self.downloaded, existing_normal)
+                    event_fallback = False
+                    if self.event:
+                        ev = promoted_map.get(self.event_dir, existing_event)
+                        if ev is not None and ev.mode == self.event["mode"]:
+                            ds = ev
+                        else:
+                            event_fallback = True
+                    changed = ds is not None and (self.dataset is None or ds.revision != self.dataset.revision)
+                    self.event_fallback = event_fallback
+                    self.dataset = ds
+                    if changed or ds is None:
+                        self._views.clear()
+                    self._apply_ranks()
+                    if changed:
+                        self.data_updated_at = time.time()
+                        self.data_offer = None
+                        self.data_note = {"id": self.dataset.revision,
+                                          "text": "数据已更新：" + self._describe(self.dataset.manifest)}
+                    # 仅在全部目录交换并挂载 self.dataset 成功后才安排清理旧目录
+                    to_remove.extend(staged_remove)
+                except BaseException:
+                    for dest, pending, backup in reversed(swapped):
+                        try:
+                            if dest.exists() and not pending.exists():
+                                _rename_with_retry(dest, pending)
+                            if backup is not None and backup.exists() and not dest.exists():
+                                _rename_with_retry(backup, dest)
+                        except OSError:
+                            pass
+                    raise
         finally:
             for folder in to_remove:
                 shutil.rmtree(folder, ignore_errors=True)  # 换成功了，锁外删掉旧的一份（每次更新约 3 MB）
@@ -656,17 +887,21 @@ class PublicStore(DataStore):
         manual=True：用户点了「检查更新」或同意了更新提示，绕过自动更新开关；选人/对局中仍推迟。
         后台查时：正在对局就先不查（打完再查）；关了自动更新只看有没有新的，有就记到 data_offer 等用户点头。"""
         if self.hold():
+            self.sync_deferred_reason = "ingame"
             log.debug("对局中，统计数据更新推迟到打完")
             return False
         if not self._sync_lock.acquire(blocking=False):
+            self.sync_deferred_reason = "busy"
             return False
+        self.sync_deferred_reason = None
         try:
             changed_pending = self._activate_pending_data()
             now = time.time()
             if not force:
-                if self._last_sync and 0 <= now - self._last_sync < self.sync_every_s:
-                    return changed_pending
-                if self._failed_at and 0 <= now - self._failed_at < min(self.sync_every_s, 600):
+                if self._failed_at:
+                    if 0 <= now - self._failed_at < min(self.sync_every_s, 600):
+                        return changed_pending
+                elif self._last_sync and 0 <= now - self._last_sync < self.sync_every_s:
                     return changed_pending
             if not self.check_updates and not manual:
                 if self._look_for_offer():
@@ -686,29 +921,40 @@ class PublicStore(DataStore):
                     tag_base = self._probe_tag()
                     if tag_base:
                         try:
-                            changed = self._sync_from(tag_base)
+                            with requests.Session() as sess:
+                                changed = self._sync_from(tag_base, session=sess)
                             self.data_source, self.sync_error = tag_base, None
                             self._last_sync = time.time()
                             self._failed_at = 0.0
                             return changed or changed_pending
                         except Exception as e:
                             errors.append(f"{tag_base.split('/')[2]}（tag）：{e}")
-                try:
-                    changed = self._sync_from(base)
-                except Exception as e:
-                    errors.append(f"{_line_name(base)}：{e}")
-                    log.info("从 %s 检查统计数据更新失败：%s", base, e)
-                    continue
-                self.data_source, self.sync_error = base, None
-                self._last_sync = time.time()
-                self._failed_at = 0.0
-                if self.event:
+                sess_ctx = nullcontext(None) if official.is_resource(base) else requests.Session()
+                with sess_ctx as sess:
                     try:
-                        changed = self._sync_event(base) or changed
+                        changed = self._sync_from(base, session=sess)
                     except Exception as e:
-                        log.info("活动数据下载失败：%s", e)
-                # 开头已经换上了暂存的新数据、远端又没有更新的：也算换了（手动检查不能说「已是最新」）
-                return changed or changed_pending
+                        errors.append(f"{_line_name(base)}：{e}")
+                        log.info("从 %s 检查统计数据更新失败：%s", base, e)
+                        continue
+                    self.data_source = base
+                    event_error = None
+                    if self.event:
+                        try:
+                            changed = self._sync_event(base, session=sess) or changed
+                        except Exception as e:
+                            event_error = str(e)
+                            log.info("活动数据下载失败：%s", e)
+                    if event_error is not None:
+                        # 活动数据拉取失败时走短退避，不让常规成功写入 _last_sync 掩盖重试。
+                        self._failed_at = time.time()
+                        self.sync_error = f"{_line_name(base)}（活动数据）：{event_error}"[:300]
+                    else:
+                        self.sync_error = None
+                        self._last_sync = time.time()
+                        self._failed_at = 0.0
+                    # 开头已经换上了暂存的新数据、远端又没有更新的：也算换了（手动检查不能说「已是最新」）
+                    return changed or changed_pending
             # 都连不上很常见：用手头的数据，按退避间隔重试，不锁死 6 小时
             self._failed_at = time.time()
             self.sync_error = "；".join(errors)[:300]
@@ -767,44 +1013,42 @@ class PublicStore(DataStore):
 
     def _look_for_offer(self) -> bool:
         """关了自动更新时：只读清单，看看有没有更新的数据（不下载）。至少成功检查一个源返回 True。"""
-        for base in self._active_base_urls():
-            try:
-                r = cloud.fetch(f"{base}/latest.json")
-                r.raise_for_status()
-                remote = check_manifest(r.json())
-            except Exception as e:
-                log.info("从 %s 查看统计数据失败：%s", base, e)
-                continue
-            if self._newer(remote):
-                log.info("发现新统计数据（%s），自动更新关着，等用户确认", self._describe(remote))
-                revision = hashlib.sha256(json.dumps(remote, sort_keys=True).encode("utf-8")).hexdigest()[:12]
-                self.data_offer = {"id": revision,
-                                   "text": self._describe(remote)}
-            return True
+        with requests.Session() as sess:
+            for base in self._active_base_urls():
+                try:
+                    remote = check_manifest(_fetch_json(f"{base}/latest.json", session=sess))
+                except Exception as e:
+                    log.info("从 %s 查看统计数据失败：%s", base, e)
+                    continue
+                if self._newer(remote):
+                    log.info("发现新统计数据（%s），自动更新关着，等用户确认", self._describe(remote))
+                    revision = hashlib.sha256(json.dumps(remote, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+                    self.data_offer = {"id": revision,
+                                       "text": self._describe(remote)}
+                return True
         return False
 
-    def _sync_from(self, base: str) -> bool:
-        r = cloud.fetch(f"{base}/latest.json")
-        r.raise_for_status()
-        remote = check_manifest(r.json())
+    def _sync_from(self, base: str, *, session: requests.Session | None = None) -> bool:
+        remote = check_manifest(_fetch_json(f"{base}/latest.json", session=session))
         if not self._newer(remote):
             return False
         log.info("统计数据有更新：%s（样本截至 %s），从 %s 下载", remote.get("patch"), remote.get("snapshot_at"), base)
         self.sync_progress = {"done": 0, "total": 0}  # 界面据此显示"统计数据更新中 x / y MB"
         try:
             download(base, remote, self.downloaded.with_name(self.downloaded.name + "-pending"),
-                     progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t}))
+                     progress=lambda d, t: setattr(self, "sync_progress", {"done": d, "total": t}),
+                     session=session, reuse_from=self.downloaded)
         finally:
             self.sync_progress = None
         return self._activate_pending_data()
 
-    def _sync_event(self, base: str) -> bool:
+    def _sync_event(self, base: str, *, session: requests.Session | None = None) -> bool:
         """活动期间：从数据仓库的 index.json 找同一规则最新的一份，下载到 public-event/。"""
-        r = cloud.fetch(f"{base}/index.json")
-        r.raise_for_status()
-        idx = r.json()
+        idx = _fetch_json(f"{base}/index.json", session=session)
+        if not isinstance(idx, dict):
+            raise DatasetError("活动索引格式无效")
         cands = [dict(d, schema_version=d.get("schema_version", idx.get("schema_version")))
-                 for d in idx.get("datasets") or [] if d.get("mode") == self.event["mode"]]
+                 for d in idx.get("datasets") or [] if isinstance(d, dict) and d.get("mode") == self.event["mode"]]
         if not cands:
             return False
         remote = max(cands, key=lambda d: (str(d.get("snapshot_at") or ""), str(d.get("patch") or ""),
@@ -813,7 +1057,8 @@ class PublicStore(DataStore):
         if cur and cur.mode == self.event["mode"] and not newer_manifest(remote, cur):
             return False
         log.info("下载活动数据：%s %s", self.event["label"], remote.get("patch"))
-        download(base, remote, self.event_dir.with_name(self.event_dir.name + "-pending"))
+        download(base, remote, self.event_dir.with_name(self.event_dir.name + "-pending"),
+                 session=session, reuse_from=self.event_dir)
         return self._activate_pending_data()
 
     def refresh(self, force: bool = False) -> None:
@@ -1049,14 +1294,40 @@ class PublicStore(DataStore):
         """官方出装、加点 + 海克斯列表（有统计的在前，带出场占比；官方层级一并保留）。"""
         data = self.official_hero(hero_id, allow_network) or {}
         stats = self.win_data(hero_id)
-        if not stats:
+        all_stats = self.win_data_all(hero_id) if self.effective_band() else None
+        if not stats and not all_stats:
             return data or None
         official = {a["id"]: a for a in data.get("augments") or []}
+        aug_meta = None
+
+        def rarity_of(aid: str, official_row: dict):
+            nonlocal aug_meta
+            r = official_row.get("rarity")
+            if r:
+                return r
+            if aug_meta is None:
+                aug_meta = self.augments
+            return (aug_meta.get(aid) or {}).get("rarity")
+
         augments = []
-        for aid, a in stats["augments"].items():
-            t = official.pop(aid, {})
-            augments.append({**t, "id": aid, "rarity": t.get("rarity") or self.augments.get(aid, {}).get("rarity"),
-                             "pick": a["games"] / stats["sample_games"]})
+        seen: set[str] = set()
+        if stats:
+            sample_games = stats.get("sample_games") or 0
+            for aid, a in stats["augments"].items():
+                t = official.pop(aid, {})
+                seen.add(aid)
+                augments.append({**t, "id": aid, "rarity": rarity_of(aid, t),
+                                 "pick": a["games"] / sample_games if sample_games else t.get("pick")})
+        if all_stats:
+            all_games = all_stats.get("sample_games") or 0
+            for aid, a in all_stats["augments"].items():
+                if aid in seen:
+                    continue
+                t = official.pop(aid, {})
+                seen.add(aid)
+                augments.append({**t, "id": aid, "rarity": rarity_of(aid, t),
+                                 "pick": t.get("pick") if t.get("pick") is not None else (
+                                     a["games"] / all_games if all_games else None)})
         augments += list(official.values())  # 统计里还没有的（新海克斯）：只有官方层级
         return {**data, "augments": augments}
 

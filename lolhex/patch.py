@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -221,15 +222,23 @@ def download(manifest: dict, changed: list[str], root: Path, sources=SOURCES, pr
                         got[0] += n
                         report(got[0])
                     try:
+                        if suffix:
+                            dl_limit = packed.get(rel) or max(want["size"] + max(want["size"] // 100, 1024), 64 * 1024)
+                        else:
+                            dl_limit = want["size"]
                         raw = http.fetch(f"{base}/files/{rel}{suffix}", timeout=timeout, on_bytes=on_bytes,
-                                         request=cloud.get_update)
-                        data = gzip.decompress(raw) if suffix else raw
+                                         request=cloud.get_update, max_bytes=dl_limit)
+                        if suffix:
+                            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                                data = stream.read(want["size"] + 1)
+                        else:
+                            data = raw
                         if len(data) != want["size"] or hashlib.sha256(data).hexdigest() != want["sha256"]:
                             raise ValueError("校验不对")
                         body = data
                         finished += share[rel]
                         break
-                    except (requests.RequestException, ValueError, OSError, EOFError) as e:
+                    except (requests.RequestException, http.FetchError, ValueError, OSError, EOFError) as e:
                         errors.append(f"{base.split('/')[2]}{suffix}：{e}")
                 if body is not None:
                     break

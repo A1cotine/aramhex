@@ -10,8 +10,11 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import shutil
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -254,6 +257,34 @@ def _unpack(raw: bytes, manifest: dict) -> dict:
     return check_payload(_json(decoded), manifest)
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """在同一目录写入唯一临时文件并 fsync，再原子替换目标（兼容 Windows 占用重试）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
+                                         prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(4):
+            try:
+                os.replace(temp, path)
+                temp = None
+                return
+            except PermissionError:
+                if sys.platform != "win32" or attempt == 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _atomic_json(path: Path, obj: dict) -> None:
     atomic_write_text(path, json.dumps(obj, ensure_ascii=False, sort_keys=True))
 
@@ -378,10 +409,11 @@ class ManagedOfficial:
         if not minutes or not sources:
             return None
         with self._lock:
-            if sources != self._last_sources:
-                return 0.0
             now = self.clock()
             failed = self._failed_at is not None
+            # 失败退避优先，避免异常路径下源比对持续返回 0 引发每秒自旋风暴。
+            if not failed and sources != self._last_sources:
+                return 0.0
             since = self._failed_at if failed else self._last_check
         if since is None or now < since:
             return 0.0  # 首次检查或系统时钟回拨后重新查一次，不能无限等未来时间。
@@ -500,6 +532,8 @@ class ManagedOfficial:
                         return changed
                     if same_pending:
                         self._record_check(checked_at, sources)
+                        with self._lock:
+                            self.last_error = None
                         return changed or self._activate()
                     raw = self._get(base + "/" + manifest["package"]["path"], manifest["package"]["size"])
                     payload = _unpack(raw, manifest)
@@ -508,9 +542,7 @@ class ManagedOfficial:
                     folder = f"{manifest['revision']}-{manifest['package']['sha256'][:12]}"
                     dest = self.root / "revisions" / folder
                     dest.mkdir(parents=True, exist_ok=True)
-                    temporary = dest / "package.tmp"
-                    temporary.write_bytes(raw)
-                    temporary.replace(dest / "package.gz")
+                    atomic_write_bytes(dest / "package.gz", raw)
                     _atomic_json(dest / "manifest.json", manifest)
                     _atomic_json(self.root / "pending.json", {"folder": folder})
                     snapshot = self._snapshot(payload, manifest)
@@ -529,7 +561,11 @@ class ManagedOfficial:
         except (OSError, ValueError, TypeError) as e:
             with self._lock:
                 self.last_error = str(e)
-            self._record_failure()
+            try:
+                _, cur_sources = self._config()
+            except Exception:
+                cur_sources = None
+            self._record_failure(cur_sources)
             return changed
         finally:
             self._sync_lock.release()

@@ -40,8 +40,8 @@ a = Analysis(
 )
 check_binary_sources(a.binaries, [sys.prefix, sys.base_prefix, os.environ["SystemRoot"], Path(SPEC).parent.parent])
 
-# 精简：去掉用不到的大文件和零引用插件（保留 qico.dll、Qt6Network、PIL/_imagingft、qwindows.dll 与 OCR 模型）。
-# 打包后的自检会跑一遍 Qt、主题、图标解码、本地 IPC、OpenCV 和文字识别，确认没删到要用的。
+# 精简：去掉用不到的大文件和零引用插件（保留 NOTICE.md、Qt6Network、platforms/qwindows.dll、.onnx 与全部 UI PNG）。
+# 打包后的自检会跑一遍 Qt、主题、图标解码、本地 IPC、OpenCV、文字识别与离线数据加载，确认没删到要用的。
 DROP_BINARIES = (
     "opencv_videoio_ffmpeg",
     "opengl32sw.dll",
@@ -50,6 +50,7 @@ DROP_BINARIES = (
     "Qt6Svg.dll",
     "iconengines/qsvgicon.dll",
     "imageformats/qsvg.dll",
+    "imageformats/qico.dll",
     "imageformats/qjpeg.dll",
     "imageformats/qwebp.dll",
     "imageformats/qtiff.dll",
@@ -65,6 +66,10 @@ DROP_BINARIES = (
     "PIL/_webp.",
     "PIL/_imagingcms.",
     "PIL/_imagingtk.",
+    "PIL/_imagingft.",
+    "_multiarray_tests",
+    "rapidocr/inference_engine/pytorch/",
+    ".dist-info/licenses/",
 )
 _DROP_LOWER = tuple(k.lower() for k in DROP_BINARIES)
 
@@ -72,6 +77,8 @@ _DROP_LOWER = tuple(k.lower() for k in DROP_BINARIES)
 def _keep(entry):
     name = entry[0].replace("\\", "/")
     name_low = name.lower()
+    if name_low.endswith("/qico.dll") or name_low == "qico.dll":
+        return False
     return not any(k in name_low for k in _DROP_LOWER) and not name.startswith("PySide6/translations/")
 
 

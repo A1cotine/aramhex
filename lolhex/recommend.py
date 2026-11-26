@@ -47,7 +47,7 @@ PBE_DISPLAY_MIN_GAMES = 30
 def win_text(row: dict) -> str:
     """显示口径独立于打分；新海克斯本英雄不足 30 局时明确显示全英雄胜率。"""
     if row.get("display_win_scope") == "global":
-        return f"全英雄胜率{row['display_win'] * 100:.1f}% · 本英雄{row.get('games') or 0}局"
+        return f"全英雄胜率{row['display_win'] * 100:.1f}% · 本英雄{row.get('games_all') or row.get('games') or 0}局"
     if row.get("basis") == "pbe" and (row.get("games") or 0) < PBE_DISPLAY_MIN_GAMES:
         return f"全英雄胜率{row['pbe_win'] * 100:.1f}% · 本英雄{row.get('games') or 0}局"
     if not row.get("games") and row.get("win_all") is not None:
@@ -266,13 +266,21 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
                                 f"{label}），平滑后较英雄基准 {d:+.1f}pp")
             r["score"] = round(d, 2)
             r["basis"] = "hero_win"
-        # 2) 未识别英雄：所有英雄合计的胜率
+        # 2) 未识别英雄：所有英雄合计的胜率（有局数时同样按贝叶斯平滑，避免低样本虚高）
         if r["score"] is None and not hero_id:
             g = global_augs.get(aid)
             if g and g.get("win") is not None and global_mean is not None:
-                d = (g["win"] - global_mean) * 100
-                r.update(win=g["win"], games=g.get("games"), score=round(d, 2), basis="global_win")
-                r["reasons"].append(f"全英雄胜率 {g['win'] * 100:.1f}%，较平均 {d:+.1f}pp")
+                g_games = g.get("games")
+                if g_games:
+                    d = smoothed_delta(g["win"], g_games, global_mean, k)
+                    r.update(win=g["win"], games=g_games, sample=sample_level(g_games),
+                             score=round(d, 2), basis="global_win")
+                    r["reasons"].append(f"全英雄胜率 {g['win'] * 100:.1f}%（{g_games}局，{SAMPLE_CN[r['sample']]}），"
+                                        f"平滑后较平均 {d:+.1f}pp")
+                else:
+                    d = (g["win"] - global_mean) * 100
+                    r.update(win=g["win"], games=g_games, score=round(d, 2), basis="global_win")
+                    r["reasons"].append(f"全英雄胜率 {g['win'] * 100:.1f}%，较平均 {d:+.1f}pp")
         # 3) 只有官方层级
         if r["score"] is None and r.get("tier") in TIER_PP:
             r["score"] = TIER_PP[r["tier"]]
@@ -299,15 +307,26 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
         aid = r.get("augment_id")
         g = global_augs.get(aid) or {}
         if ((store.augments.get(aid) or {}).get("new") and r.get("basis") == "hero_win"
-                and (r.get("games") or 0) < PBE_DISPLAY_MIN_GAMES and g.get("games")
+                and (r.get("games_all") or r.get("games") or 0) < PBE_DISPLAY_MIN_GAMES and g.get("games")
                 and g.get("win") is not None):
             r.update(display_win_scope="global", display_win=g["win"])
     scored = [r for r in results if r["score"] is not None]
     # 样本够不够按全体局数（选了分段时分数主要来自全体数据），没选分段就是本身的局数
-    hero_games = [r.get("games_all") or r.get("games") or 0 for r in scored if r.get("basis") == "hero_win"]
-    most = max(hero_games, default=0)
+    stat_games = [r.get("games_all") or r.get("games") or 0 for r in scored if r.get("basis") in ("hero_win", "global_win")]
+    most = max(stat_games, default=0)
     for r in scored:
-        if r.get("basis") != "hero_win":
+        basis = r.get("basis")
+        if basis == "pbe":
+            pbe_games = r.get("pbe_games") or 0
+            if pbe_games < RELIABLE_GAMES:
+                r["sample_warning"] = True
+                if most >= RELIABLE_GAMES:
+                    r["thin"] = "few"
+                    r["reasons"].append("测试服样本偏少，同屏有正式服样本充足的海克斯，不作首选")
+            continue
+        if basis not in ("hero_win", "global_win"):
+            continue
+        if basis == "global_win" and r.get("games") is None:
             continue
         g = r.get("games_all") or r.get("games") or 0
         if g < RELIABLE_GAMES:

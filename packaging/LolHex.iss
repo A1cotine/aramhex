@@ -1,4 +1,4 @@
-; 海克斯大乱斗助手安装包。由 packaging/package.ps1 调用（build.ps1 打完程序目录后也走它）。
+﻿; 海克斯大乱斗助手安装包。由 packaging/package.ps1 调用（build.ps1 打完程序目录后也走它）。
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
@@ -58,8 +58,12 @@ Source: "{#Terms}"; DestDir: "{app}"; DestName: "使用条款.txt"; Flags: ignor
 Type: filesandordirs; Name: "{app}\_internal"
 
 [UninstallDelete]
-; 增量更新会往 _internal 里加安装时没有的文件，卸载记录里没有它们，这里整目录删掉
+; 增量更新会往 _internal 里加安装时没有的文件，并可能残留更新目录或状态文件，卸载时一并清理
 Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\_update_old"
+Type: filesandordirs; Name: "{app}\_update_new"
+Type: files; Name: "{app}\update-failed.txt"
+Type: files; Name: "{app}\update-rollback-incomplete.txt"
 
 [Icons]
 Name: "{group}\海克斯大乱斗助手"; Filename: "{app}\AramHex.exe"
@@ -124,6 +128,13 @@ begin
       end;
     end;
   end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { 按当前安装路径关闭已运行托盘实例，与卸载隔离复用同一路径匹配逻辑，避免覆盖安装冲突且不误伤便携版。 }
+  CloseInstalledAramHex(ExpandConstant('{app}\AramHex.exe'));
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

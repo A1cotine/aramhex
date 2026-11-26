@@ -278,7 +278,7 @@ def download(info: dict, progress=None, folder: Path | None = None, slow_bps: fl
                     if progress:
                         progress(done, total)
                     spent = time.monotonic() - start
-                    if slow_bps and spent >= slow_after_s and done / spent < slow_bps and done < total:
+                    if slow_bps and spent >= slow_after_s and done / spent < slow_bps and (not total or done < total):
                         raise SlowDownload(f"下载太慢（{done / spent / 1024:.0f}KB/s）")
         if h.hexdigest() != info["sha256"]:
             raise ValueError("安装包校验失败（下载不完整或文件被改过）")

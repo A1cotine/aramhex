@@ -16,7 +16,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 MAX_BYTES = 4000
 MAX_FILE_BYTES = 1024 * 1024
-CHECK_INTERVAL_S = 5.0
+CHECK_INTERVAL_S = 4.0
 _file = None  # 进程结束前一直开着：崩溃时 faulthandler 直接往这个句柄写
 _last_check = 0.0
 _last_size = 0
@@ -37,6 +37,7 @@ def enable(home: Path) -> None:
         _file = None
     _last_check = 0.0
     _last_size = 0
+    fh = None
     try:
         if path.exists():
             with open(path, "rb") as f:
@@ -44,9 +45,15 @@ def enable(home: Path) -> None:
                 text = f.read().decode("utf-8", "replace").strip()
             if text:
                 log.warning("上次运行记录到底层异常（可能已闪退）：\n%s", text)
-        _file = open(path, "w", encoding="utf-8")
-        faulthandler.enable(file=_file, all_threads=True)
+        fh = open(path, "w", encoding="utf-8")
+        faulthandler.enable(file=fh, all_threads=True)
+        _file = fh
     except (OSError, ValueError, RuntimeError) as e:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
         log.info("崩溃记录没有打开：%s", e)
 
 
@@ -64,15 +71,35 @@ def enforce_limit() -> None:
             return
     try:
         size = os.fstat(_file.fileno()).st_size
-        _last_check = now
-        _last_size = size
-        if size <= MAX_FILE_BYTES:
-            return
-        faulthandler.disable()
-        _file.close()
     except (OSError, ValueError) as e:
-        log.info("崩溃记录没有关掉：%s", e)
+        log.info("崩溃记录状态不可读，停止记录：%s", e)
+        fh = _file
+        _file = None
+        _last_check = 0.0
+        _last_size = 0
+        try:
+            faulthandler.disable()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+        return
+    _last_check = now
+    _last_size = size
+    if size <= MAX_FILE_BYTES:
+        return
+    fh = _file
     _file = None
     _last_check = 0.0
     _last_size = 0
+    try:
+        faulthandler.disable()
+    except (OSError, ValueError, RuntimeError) as e:
+        log.info("崩溃记录没有关掉：%s", e)
+    try:
+        fh.close()
+    except OSError as e:
+        log.info("崩溃记录文件没有关掉：%s", e)
     log.warning("底层异常记录超过 %d 字节，这次运行不再记录", MAX_FILE_BYTES)

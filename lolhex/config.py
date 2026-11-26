@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -231,9 +232,10 @@ class Settings:
                 setattr(self, key, value)
 
     def mark_user(self, *keys: str) -> None:
-        for k in keys:
-            if k not in self.user_set:
-                self.user_set.append(k)
+        with self._lock:
+            for k in keys:
+                if k not in self.user_set:
+                    self.user_set.append(k)
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -298,6 +300,63 @@ class Settings:
         s.user_set = [k for k in s.user_set if k != "overlay"]
         if s.data_band == "top":
             s.data_band = "high"  # 1.1.1 去掉「顶尖」，和「高分」合成「前 5%」
+        # 手改 config.json 的数值、布尔、枚举与文本字段兜底，防止异常类型或越界值在运行时崩掉引擎
+        dflt = cls()
+        float_bounds = {
+            "refresh_hours": (1.0, 72.0),
+            "bootstrap_interval_s": (1.0, 120.0),
+            "fallback_scan_s": (10.0, 900.0),
+            "fallback_proven_s": (10.0, 3600.0),
+            "fallback_first_s": (3.0, 900.0),
+            "garbled_rescan_s": (1.0, 600.0),
+            "full_scan_gap_x": (0.0, 20.0),
+            "auto_idle_factor": (0.0, 20.0),
+            "recheck_seconds": (1.0, 60.0),
+            "pending_seconds": (0.1, 5.0),
+            "active_hold_s": (0.0, 30.0),
+            "match_threshold": (50.0, 99.0),
+        }
+        for name, (lo, hi) in float_bounds.items():
+            val = getattr(s, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not lo <= val <= hi:
+                setattr(s, name, getattr(dflt, name))
+            else:
+                setattr(s, name, float(val))
+        int_bounds = {
+            "scan_interval_ms": (100, 5000),
+            "idle_scan_ms": (100, 5000),
+            "garbled_rescan_max": (0, 100),
+            "low_match_reads": (1, 10),
+            "smoothing_games": (0, 10000),
+        }
+        for name, (lo, hi) in int_bounds.items():
+            val = getattr(s, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                setattr(s, name, getattr(dflt, name))
+            elif isinstance(val, float) and not val.is_integer():
+                setattr(s, name, getattr(dflt, name))
+            elif not lo <= int(val) <= hi:
+                setattr(s, name, getattr(dflt, name))
+            else:
+                setattr(s, name, int(val))
+        enum_choices = {
+            "vision_priority": {"normal", "below_normal", "lowest"},
+            "color_check": {"log", "reject", "off"},
+            "overlay_corner": {"top-right", "top-left"},
+            "badge_position": {"top", "bottom"},
+            "data_band": {"", "casual", "mid", "high"},
+        }
+        for name, choices in enum_choices.items():
+            val = getattr(s, name)
+            if not isinstance(val, str) or val not in choices:
+                setattr(s, name, getattr(dflt, name))
+        for name in ("check_data_updates", "scan_when_mode_unknown", "vision_eco",
+                     "vision_no_throttle", "group_confirm", "calib_restore", "seen_welcome"):
+            if not isinstance(getattr(s, name), bool):
+                setattr(s, name, getattr(dflt, name))
+        for name in ("riot_id", "seen_notice", "last_version"):
+            if not isinstance(getattr(s, name), str):
+                setattr(s, name, getattr(dflt, name))
         if broken:
             # 实在读不懂：原文件留个备份，后面照常写新的；用户在里面关没关匿名统计看不出来，这次就当关了，
             # 能从原文里找到 "send_usage": true/false 就照它的

@@ -15,7 +15,7 @@ UA = (
 
 _tls = threading.local()
 _lock = threading.Lock()
-_last_request = 0.0
+_last_request: float | None = None
 # 两次请求之间至少间隔多少秒；所有数据源共用，保证低频。
 MIN_INTERVAL = 0.35
 
@@ -57,7 +57,7 @@ def _throttle() -> None:
     global _last_request
     with _lock:
         now = time.monotonic()
-        target = now if _last_request == 0.0 else max(now, _last_request + MIN_INTERVAL)
+        target = now if _last_request is None else max(now, _last_request + MIN_INTERVAL)
         _last_request = target
     wait = target - now
     if wait > 0:
@@ -92,7 +92,8 @@ def get_json(url: str, **kw):
 
 
 def fetch(url: str, *, timeout: float = 30, headers: dict | None = None, on_bytes=None,
-          request=None, session: requests.Session | None = None, max_bytes: int | None = None) -> bytes:
+          request=None, session: requests.Session | None = None, max_bytes: int | None = None,
+          total_timeout: float | None = 120.0) -> bytes:
     """边下边报进度的下载（更新文件、统计数据用）：每收到一块就调 on_bytes(这一块的字节数)。"""
     if request is not None:
         get_response = request
@@ -101,11 +102,24 @@ def fetch(url: str, *, timeout: float = 30, headers: dict | None = None, on_byte
     else:
         get_response = requests.get
     req_timeout = _split_timeout(timeout)
+    deadline = (time.monotonic() + float(total_timeout)) if total_timeout is not None and total_timeout > 0 else None
     with get_response(url, headers=headers, timeout=req_timeout, stream=True) as r:
         r.raise_for_status()
+        if max_bytes is not None:
+            resp_headers = getattr(r, "headers", None)
+            cl = resp_headers.get("Content-Length") if hasattr(resp_headers, "get") else None
+            if cl is not None:
+                try:
+                    content_len = int(str(cl).strip())
+                except ValueError:
+                    content_len = None
+                if content_len is not None and content_len > max_bytes:
+                    raise FetchError(f"响应超过大小上限（{max_bytes} 字节）：{url}")
         chunks = []
         total = 0
         for chunk in r.iter_content(64 * 1024):
+            if deadline is not None and time.monotonic() > deadline:
+                raise FetchError(f"下载超过总超时上限（{total_timeout:.0f} 秒）：{url}")
             if not chunk:
                 continue
             total += len(chunk)

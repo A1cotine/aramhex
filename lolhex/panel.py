@@ -44,10 +44,12 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
     blend = recommend.band_blend(store, hid, ag, k)  # 选了分段：Δ 和三选一一样按分段、全体综合
 
     augs = []
-    for a in data.get("augments", []):
+    seen_ids: set[str] = set()
+
+    def build_aug_row(a: dict) -> dict | None:
         aid = a["id"]
         if aid in recommend.HIDDEN_AUGMENTS or aid in excluded:
-            continue
+            return None
         meta = augments.get(aid, {})
         raw_name = meta.get("name")
         if not raw_name:
@@ -68,11 +70,31 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
             source = "public"
         else:
             source = None
-        augs.append({**a, "name": recommend.display_name(aid, raw_name), "icon": meta.get("icon"),
-                     "desc": meta.get("desc"), "win": x.get("win"), "games": x.get("games"),
-                     "source": source,
-                     "delta": None if d is None else round(d, 2),
-                     "sample": recommend.sample_level((bl or {}).get("games_all") or x.get("games"))})
+        row = {**a, "rarity": a.get("rarity") or meta.get("rarity"),
+               "name": recommend.display_name(aid, raw_name), "icon": meta.get("icon"),
+               "desc": meta.get("desc"), "win": x.get("win"), "games": x.get("games"),
+               "source": source,
+               "delta": None if d is None else round(d, 2),
+               "sample": recommend.sample_level((bl or {}).get("games_all") or x.get("games"))}
+        if bl is not None:
+            row["win_all"] = bl.get("win_all")
+            row["games_all"] = bl.get("games_all")
+        return row
+
+    for a in data.get("augments", []):
+        seen_ids.add(a["id"])
+        row = build_aug_row(a)
+        if row is not None:
+            augs.append(row)
+    # 选分段时，对本段 0 局但全体有数据（存在于 blend）且不在官方海克斯列表中的条目进行补齐
+    if blend:
+        for aid in blend:
+            if aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+            row = build_aug_row({"id": aid})
+            if row is not None:
+                augs.append(row)
 
     items = store.items
 

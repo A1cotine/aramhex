@@ -44,8 +44,10 @@ if (-not $testBuild) {
 }
 
 [IO.Directory]::CreateDirectory($Out) | Out-Null
-$work = Join-Path $Out ('.aramhex-package-' + [Guid]::NewGuid().ToString('N'))
+# 工作目录放在 $Out 同卷以保证 File.Replace 原子替换，并保持短名避开 Windows MAX_PATH。
+$work = Join-Path $Out ('.p-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 [IO.Directory]::CreateDirectory($work) | Out-Null
+$stageRoot = $null
 $keepWork = $false
 try {
     $setup = $null
@@ -61,8 +63,9 @@ try {
         $setup = "AramHex-Setup-$Version.exe"
     }
 
-    # 便携版：同一份程序目录加 portable.txt。
-    $stage = Join-Path $work "AramHex-$Version"
+    # 便携版：同一份程序目录加 portable.txt。暂存目录建在系统短临时目录下，避开深路径 MAX_PATH 崩溃。
+    $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('ahx-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    $stage = Join-Path $stageRoot "AramHex-$Version"
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     foreach ($item in Get-ChildItem -Force -LiteralPath $Dist) {
         Copy-Item -LiteralPath $item.FullName -Recurse -Destination $stage -Force
@@ -149,5 +152,10 @@ https://github.com/czgreat/aramhex/releases
         '{0}  {1:N1} MB' -f $file.Name, ($file.Length / 1MB)
     }
 } finally {
-    if (-not $keepWork) { Remove-Item -LiteralPath $work -Recurse -Force }
+    if ($stageRoot -and (Test-Path -LiteralPath $stageRoot)) {
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $keepWork -and (Test-Path -LiteralPath $work)) {
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
 }

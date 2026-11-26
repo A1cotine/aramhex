@@ -11,8 +11,8 @@ import requests
 
 from . import cloud, official
 
-# 从游戏客户端复制的名字前后带看不见的方向控制符（⁦名字⁩#⁦编号⁩），不去掉永远查不到（10-23 日志里 5 个人反复查不到）
-_INVISIBLE = re.compile("[​-‏‪-‮⁠-⁩﻿]")
+# 从游戏客户端复制的名字前后带看不见的方向控制符（如 U+2066/U+2069 隔离符），不去掉永远查不到（10-23 日志里 5 个人反复查不到）
+_INVISIBLE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 
 class RankError(Exception):
