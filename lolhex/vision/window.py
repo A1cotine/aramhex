@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import sys
 import threading
@@ -16,12 +17,17 @@ CLIENT_CLASS = "RCLIENT"
 
 IS_WINDOWS = sys.platform == "win32"
 
+_WIN_DLL = getattr(ctypes, "WinDLL", None)
+_BYREF = ctypes.byref
+_POINTER = ctypes.POINTER
+_C_INT = ctypes.c_int
+_C_LONG = ctypes.c_long
+
 
 def _configure_user32(user32) -> None:
-    win_dll = getattr(ctypes, "WinDLL", None)
-    if win_dll is None or not isinstance(user32, win_dll):
+    if _WIN_DLL is None or not isinstance(user32, _WIN_DLL):
         return
-    # HWND 是指针宽度，不能用 ctypes 默认的 c_int 传递或接收。
+    # HWND / HMONITOR 是指针宽度，不能用 ctypes 默认的 c_int 传递或接收。
     hwnd, flag = wintypes.HWND, wintypes.BOOL
     signatures = (
         ("FindWindowW", (wintypes.LPCWSTR, wintypes.LPCWSTR), hwnd),
@@ -30,17 +36,35 @@ def _configure_user32(user32) -> None:
         ("IsWindow", (hwnd,), flag),
         ("IsIconic", (hwnd,), flag),
         ("IsWindowVisible", (hwnd,), flag),
-        ("GetClientRect", (hwnd, ctypes.POINTER(wintypes.RECT)), flag),
-        ("GetWindowRect", (hwnd, ctypes.POINTER(wintypes.RECT)), flag),
-        ("ClientToScreen", (hwnd, ctypes.POINTER(wintypes.POINT)), flag),
-        ("SetWindowPos", (hwnd, hwnd, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT), flag),
-        ("GetClassNameW", (hwnd, wintypes.LPWSTR, ctypes.c_int), ctypes.c_int),
-        ("GetWindowThreadProcessId", (hwnd, ctypes.POINTER(wintypes.DWORD)), wintypes.DWORD),
+        ("GetClientRect", (hwnd, _POINTER(wintypes.RECT)), flag),
+        ("GetWindowRect", (hwnd, _POINTER(wintypes.RECT)), flag),
+        ("ClientToScreen", (hwnd, _POINTER(wintypes.POINT)), flag),
+        ("SetWindowPos", (hwnd, hwnd, _C_INT, _C_INT, _C_INT, _C_INT, wintypes.UINT), flag),
+        ("GetClassNameW", (hwnd, wintypes.LPWSTR, _C_INT), _C_INT),
+        ("GetWindowThreadProcessId", (hwnd, _POINTER(wintypes.DWORD)), wintypes.DWORD),
     )
     for name, argtypes, restype in signatures:
         function = getattr(user32, name)
         function.argtypes = argtypes
         function.restype = restype
+    optional = (
+        ("MonitorFromPoint", (wintypes.POINT, wintypes.DWORD), wintypes.HMONITOR),
+        ("GetDpiForWindow", (hwnd,), wintypes.UINT),
+    )
+    for name, argtypes, restype in optional:
+        function = getattr(user32, name, None)
+        if function is not None:
+            function.argtypes = argtypes
+            function.restype = restype
+
+
+def _configure_shcore(shcore) -> None:
+    if _WIN_DLL is None or not isinstance(shcore, _WIN_DLL):
+        return
+    function = getattr(shcore, "GetDpiForMonitor", None)
+    if function is not None and function.argtypes is None:
+        function.argtypes = (wintypes.HMONITOR, _C_INT, _POINTER(wintypes.UINT), _POINTER(wintypes.UINT))
+        function.restype = _C_LONG
 
 
 if IS_WINDOWS:
@@ -139,6 +163,66 @@ def dpi_info(hwnd: int = 0) -> str:
         return f"{aw} DPI {dpi}" if dpi else aw
     except (AttributeError, OSError):
         return ""
+
+
+def _dpi_to_scale(dpi) -> float | None:
+    try:
+        val = float(dpi)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return max(0.5, min(4.0, val / 96.0))
+
+
+def monitor_scale(rect: Rect | None = None, hwnd: int = 0) -> float:
+    """取得游戏窗口所在显示器的 DPI 缩放倍数（96 DPI → 1.0），供多屏混合缩放下计算浮窗热区与位置。
+
+    Windows 上若 hwnd 非 0 优先尝试 user32.GetDpiForWindow；否则（或不可用时）若 rect 非空则按矩形中心点
+    通过 MonitorFromPoint + shcore.GetDpiForMonitor 获取；非 Windows 或异常时稳健返回 1.0。"""
+    if not IS_WINDOWS:
+        return 1.0
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return 1.0
+    byref = getattr(ctypes, "byref", _BYREF)
+    if hwnd:
+        try:
+            u = windll.user32
+            if _WIN_DLL is not None and isinstance(u, _WIN_DLL):
+                fn = getattr(u, "GetDpiForWindow", None)
+                if fn is not None and fn.argtypes is None:
+                    fn.argtypes = (wintypes.HWND,)
+                    fn.restype = wintypes.UINT
+            else:
+                fn = getattr(u, "GetDpiForWindow", None)
+            if fn is not None:
+                scale = _dpi_to_scale(fn(int(hwnd)))
+                if scale is not None:
+                    return scale
+        except Exception:
+            pass
+    if rect is not None:
+        try:
+            u = windll.user32
+            if _WIN_DLL is not None and isinstance(u, _WIN_DLL):
+                mfp = getattr(u, "MonitorFromPoint", None)
+                if mfp is not None and mfp.argtypes is None:
+                    mfp.argtypes = (wintypes.POINT, wintypes.DWORD)
+                    mfp.restype = wintypes.HMONITOR
+            s = windll.shcore
+            _configure_shcore(s)
+            pt = wintypes.POINT(int(rect.left + rect.width // 2), int(rect.top + rect.height // 2))
+            hmon = u.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+            if hmon:
+                dx, dy = wintypes.UINT(), wintypes.UINT()
+                if s.GetDpiForMonitor(hmon, 0, byref(dx), byref(dy)) == 0:  # MDT_EFFECTIVE_DPI / S_OK
+                    scale = _dpi_to_scale(dx.value or dy.value)
+                    if scale is not None:
+                        return scale
+        except Exception:
+            pass
+    return 1.0
 
 
 # 贴在客户端/游戏上的自己的悬浮小窗：点它时前台变成它，但画面上客户端还在，按客户端仍在前台算

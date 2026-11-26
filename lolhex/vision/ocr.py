@@ -25,22 +25,25 @@ import numpy as np
 from .. import cloud
 
 log = logging.getLogger(__name__)
-# 当短边小于 det limit_side_len（默认 736）且按 min 模式等比放大后长边超过此值时（如选人 707x59 称号条
-# 会被放大 12.5 倍成 8832x736），临时改用 max 模式保持 1:1 原分辨率检测；正常游戏整块画面（如 972x540、1459x810）不受影响。
+# 当短边小于 det limit_side_len（默认 736）、宽高比达到细长条阈值且按 min 模式等比放大后长边超过此值时
+# （如选人 707x59 称号条会被放大 12.5 倍成 8832x736），临时改用 max 模式保持 1:1 原分辨率检测；
+# 正常游戏整块画面（如 972x540、1459x810 及各类宽屏裁剪区）不受影响。
 NARROW_DET_MAX_LONG = 1600
+NARROW_DET_MIN_ASPECT = 3.0
 
 
 def _pkg_version(package: str) -> str:
     try:
         return version(package)
     except PackageNotFoundError:
-        try:
-            mod = importlib.import_module(package)
-            ver = getattr(mod, "__version__", None)
-            if ver:
-                return str(ver)
-        except Exception:
-            pass
+        for mod_name in (package, f"{package}._version"):
+            try:
+                mod = importlib.import_module(mod_name)
+                ver = getattr(mod, "__version__", None) or getattr(mod, "version", None)
+                if isinstance(ver, str) and ver:
+                    return ver
+            except Exception:
+                continue
         return "unknown"
 
 
@@ -131,7 +134,9 @@ class OCR:
                 and isinstance(img, np.ndarray) and img.ndim >= 2):
             h, w = int(img.shape[0]), int(img.shape[1])
             short, long = min(h, w), max(h, w)
-            if 0 < short < limit_side and long * (limit_side / short) > NARROW_DET_MAX_LONG:
+            if (0 < short < limit_side
+                    and long / max(1, short) >= NARROW_DET_MIN_ASPECT
+                    and long * (limit_side / short) > NARROW_DET_MAX_LONG):
                 text_det.limit_type = "max"
                 switched = True
         try:
@@ -209,13 +214,19 @@ class OCR:
         value falls back to recognizing every crop.
         """
         required = ("load_img", "preprocess_img", "detect_and_crop", "recognize_txt")
-        self.last_full_timing = None
         if not all(callable(getattr(self._engine, name, None)) for name in required):
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    self.last_full_timing = None
+            else:
+                self.last_full_timing = None
             lines = self.detect(img)
             return lines, {"detected": len(lines), "recognized": len(lines), "early": False}
         started = time.perf_counter()
         with self._lock:
             acquired = time.perf_counter()
+            self.last_full_timing = None
             boxes, crops, det_s = self._regions(img)
             decoded, rec_s = {}, 0.0
             threshold = float(getattr(self._engine, "text_score", .5))

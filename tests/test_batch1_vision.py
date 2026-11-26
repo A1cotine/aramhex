@@ -712,3 +712,363 @@ def test_wengweng_monster_alias_matches_3058():
     matcher = NameMatcher({"3058": ["嗡嗡怪兽", *aliases["3058"]]}, threshold=72.0, min_margin=6.0)
     assert matcher.match("喻喻怪兽") == ("3058", 100.0)
     assert matcher.match("嗡嗡怪兽") == ("3058", 100.0)
+
+
+# ---------- 9. 视觉全量审计 P0 / P1 / P2 回归测试 ----------
+
+
+def test_read_strip_size_mismatch_does_not_crash_with_cv2_error():
+    """3→4 布局并发切换导致窄 strip 落入 4 张区域时，安全返回 None，绝不抛 cv2.error 或污染指纹。"""
+    names = {"1": "炽燃利息", "2": "虚幻武器", "3": "泰坦的坚决", "4": "质变：棱彩阶"}
+
+    class CountingOCR:
+        calls = 0
+
+        def recognize(self, image):
+            self.calls += 1
+            return "炽燃利息", 0.99
+
+    win = Rect(0, 0, 1920, 1080)
+    for rarities in (None, {"1": "gold", "2": "gold", "3": "gold", "4": "prismatic"}):
+        ocr = CountingOCR()
+        det = AugmentDetector(NameMatcher(names), ocr=ocr, rarities=rarities)
+        det.calibration = Calibration.default(1920, 1080, count=3)
+        det._layout_changed()
+        sr3 = det.strip_rect(win)
+        strip3 = np.full((sr3.height, sr3.width, 3), 40, np.uint8)
+
+        # 截完 3 张 strip 后并发切到 4 张布局：第 4 列越界不能触发 cv2.error: !_src.empty()
+        det.calibration = Calibration.default(1920, 1080, count=4)
+        det._layout_changed()
+        assert det.check_strip(strip3, win) is None
+        assert ocr.calls == 0
+        assert det._last_fp is None
+        assert det._last_window is None
+        assert det._idle_read_at == float("-inf")
+
+        # 严重截断短图（某列宽/高不足目标框一半）与空图防御：均安全返回 None，不触发 OCR 或污染状态
+        sr4 = det.strip_rect(win)
+        short_h = np.full((max(1, sr4.height // 3), sr4.width, 3), 40, np.uint8)
+        short_w = np.full((sr4.height, max(1, sr4.width - 260), 3), 40, np.uint8)
+        assert det.check_strip(short_h, win) is None
+        assert det.check_strip(short_w, win) is None
+        assert det.check_strip(np.zeros((0, 0, 3), np.uint8), win) is None
+        assert ocr.calls == 0
+        assert det._last_fp is None
+        assert det._last_window is None
+        assert det._idle_read_at == float("-inf")
+
+
+def test_stale_strip_commit_does_not_pollute_fingerprint_or_idle_read_at(monkeypatch):
+    """_read_strip 因并发替换 calibration 或 set_matcher 作废时，不写脏 _last_fp / _last_window / _idle_read_at。"""
+    clock = [100.0]
+    monkeypatch.setattr(det_mod.time, "monotonic", lambda: clock[0])
+    names = {"1": "炽燃利息", "2": "虚幻武器", "3": "泰坦的坚决"}
+
+    class HookOCR:
+        def __init__(self):
+            self.calls = 0
+            self.reply = ["炽燃利息", "虚幻武器", "泰坦的坚决"]
+            self.hook = None
+
+        def recognize(self, image):
+            self.calls += 1
+            if self.hook:
+                self.hook(self.calls)
+            return self.reply[(self.calls - 1) % len(self.reply)], 0.99
+
+    ocr = HookOCR()
+    det = AugmentDetector(NameMatcher(names), ocr=ocr)
+    win = Rect(0, 0, 1920, 1080)
+    det.calibration = Calibration.default(1920, 1080, count=3)
+    det.calibration.guess = False
+    det._layout_changed()
+    sr = det.strip_rect(win)
+
+    # 1) 先正常读一帧，建立合法 _last_fp 与 _idle_read_at=100.0
+    strip1 = np.full((sr.height, sr.width, 3), 20, np.uint8)
+    assert det.check_strip(strip1, win).slots == ["1", "2", "3"]
+    fp1 = det._last_fp.copy()
+    assert det._idle_read_at == 100.0
+
+    # 2) 帧变化为 strip2，但 OCR 期间并发替换 calibration（保留 _cells 引用）：
+    #    本轮提交作废，绝不能把 _last_fp 污染为 fp2 或推进 _idle_read_at
+    clock[0] = 105.0
+    strip2 = np.full((sr.height, sr.width, 3), 200, np.uint8)
+    assert det_mod.fp_changed(fp1, det_mod.fingerprint(strip2))
+    start = ocr.calls
+
+    def swap_calib(n):
+        if n == start + 1:
+            with det._track_lock:
+                det.calibration = Calibration(list(det.calibration.boxes), det.calibration.size, guess=False)
+
+    ocr.hook = swap_calib
+    assert det.check_strip(strip2, win) is None
+    assert np.array_equal(det._last_fp, fp1)
+    assert det._idle_read_at == 100.0
+
+    # 去掉 hook 后再读同一帧 strip2：未写脏指纹，不会误走缓存
+    ocr.hook = None
+    calls_before = ocr.calls
+    assert det.check_strip(strip2, win).slots == ["1", "2", "3"]
+    assert ocr.calls > calls_before
+    assert det._idle_read_at == 105.0
+
+    # 3) 空闲态开启 idle_ocr_guard：0 命中正常推进 _idle_read_at；但 set_matcher 并发作废时不推进 _idle_read_at
+    det.clear_tracking()
+    det.idle_ocr_guard = True
+    ocr.reply = ["", "", ""]
+    clock[0] = 200.0
+    idle1 = np.full((sr.height, sr.width, 3), 15, np.uint8)
+    assert det.check_strip(idle1, win) is None
+    assert det._idle_read_at == 200.0 and det._last_fp is not None
+
+    clock[0] = 202.0
+    idle2 = np.full((sr.height, sr.width, 3), 45, np.uint8)
+    start2 = ocr.calls
+    ocr.hook = lambda n: det.set_matcher(NameMatcher(names)) if n == start2 + 1 else None
+    assert det.check_strip(idle2, win) is None
+    assert det._idle_read_at == 200.0
+    assert det._last_fp is None
+
+    # 下一轮暗背景不会误走 idle_skipped（因为 _idle_read_at 未被推进到 202.0），正常重读并更新时间戳
+    ocr.hook = None
+    clock[0] = 202.3
+    calls_before = ocr.calls
+    assert det.check_strip(idle2, win) is None
+    assert ocr.calls == calls_before + 3
+    assert det.cost.get("idle_skipped", 0) == 0
+    assert det._idle_read_at == 202.3
+
+
+def test_garbled_reads_reset_on_layout_and_calibration_changes():
+    """_layout_changed / ensure_calibration / reset_calibration / _calibrate / restore_calibration 统一清零 _garbled_reads。"""
+    names = {"1": "炽燃利息", "2": "虚幻武器", "3": "泰坦的坚决"}
+    det = AugmentDetector(NameMatcher(names))
+    det.ensure_calibration(1920, 1080)
+
+    def dirty():
+        det._garbled_reads = 2
+        det._garbled_since = 10.0
+        assert det.layout_suspect
+
+    dirty()
+    det._layout_changed()
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+    dirty()
+    det.ensure_calibration(1280, 720)
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+    dirty()
+    group = [
+        (TextLine(txt, 1.0, (cx - 40, 420, cx + 40, 460)), aid, 100.0)
+        for cx, aid, txt in zip((590, 960, 1330), ("1", "2", "3"), ("炽燃利息", "虚幻武器", "泰坦的坚决"))
+    ]
+    assert det._calibrate(group, 1920, 1080)
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+    dirty()
+    det.restore_calibration()
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+    dirty()
+    det.reset_calibration()
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+
+def test_alternate_count_isolates_garbled_reads_between_three_and_four(monkeypatch, tmp_path):
+    """alternate_count 纯空闲切换时按张数独立保存/恢复 _garbled_reads 与 _garbled_since，不跨布局误触发 layout_suspect。"""
+    det, ocr, clock, win, three, four = _setup_alternating_detector(monkeypatch, tmp_path)
+    sr3 = det.strip_rect(win)
+    strip3 = np.full((sr3.height, sr3.width, 3), 30, np.uint8)
+
+    # 3 张读到 1 次清晰半截字：仅记在 3 张槽，不触发 layout_suspect
+    ocr.reply = "倒倒黄"
+    assert det.check_strip(strip3, win) is None
+    assert det._garbled_reads == 1 and not det.layout_suspect
+
+    # 切到 4 张：4 张槽从 0 开始，不受 3 张残留影响
+    clock[0] += 0.3
+    assert det.alternate_count(win.width, win.height) and det.calibration is four
+    assert det._garbled_reads == 0 and not det.layout_suspect
+
+    sr4 = det.strip_rect(win)
+    strip4 = np.full((sr4.height, sr4.width, 3), 35, np.uint8)
+    assert det.check_strip(strip4, win) is None
+    # 4 张独立计数为 1（绝不是 3 张的 1 + 4 张的 1 = 2），未误触发 layout_suspect，且 _idle_slots 完好保留
+    assert det._garbled_reads == 1 and not det.layout_suspect
+    assert 3 in det._idle_slots
+
+    # 推进时间：距 3 张首次杂字已 1.1s >= GARBLED_HOLD_S，但当前在 4 张且 4 张自身仅过 0.8s < 1.0s
+    clock[0] += 0.8
+    assert not det.layout_suspect
+
+    # 切回 3 张并给正常空白变化帧：3 张恢复并立刻被 fresh 空读清零，不破坏 4 张槽
+    assert det.alternate_count(win.width, win.height) and det.calibration is three
+    assert 4 in det._idle_slots
+    ocr.reply = ""
+    strip3[:] = 70
+    assert det.check_strip(strip3, win) is None
+    assert det._garbled_reads == 0 and not det.layout_suspect
+    assert 4 in det._idle_slots
+
+
+def test_band_ultrawide_narrows_and_preserves_16_9_and_4_3():
+    """_band：16:9 保持原 BAND，4:3 自动放宽，21:9/32:9 按高度比例对称收窄且完整覆盖三/四选一卡片。"""
+    # 16:9 像素级与原 BAND 完全一致
+    for W, H in ((1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)):
+        assert _band(W, H) == (int(det_mod.BAND[0] * W), int(det_mod.BAND[1] * H),
+                               int(det_mod.BAND[2] * W), int(det_mod.BAND[3] * H))
+
+    # 4:3 / 5:4 向外放宽并覆盖四选一全部默认框
+    for W, H in ((1440, 1080), (1280, 1024)):
+        x0, y0, x1, y1 = _band(W, H)
+        assert x0 < int(det_mod.BAND[0] * W) and x1 > int(det_mod.BAND[2] * W)
+        c4 = Calibration.default(W, H, count=4).pixel_boxes(W, H)
+        assert x0 <= c4[0][0] and c4[-1][2] <= x1
+
+    # 21:9 / 32:9 对称收窄至同高度 16:9 的内容区宽度，且同时覆盖三选一与四选一
+    for W, H, ref_w in ((2560, 1080, 1920), (3840, 1080, 1920), (3440, 1440, 2560), (5120, 1440, 2560)):
+        x0, y0, x1, y1 = _band(W, H)
+        rx0, _, rx1, _ = _band(ref_w, H)
+        assert x0 > int(det_mod.BAND[0] * W) and x1 < int(det_mod.BAND[2] * W)
+        assert abs((x1 - x0) - (rx1 - rx0)) <= 1
+        assert abs((x0 + x1) - W) <= 1
+        for count in (3, 4):
+            boxes = Calibration.default(W, H, count=count).pixel_boxes(W, H)
+            assert x0 <= boxes[0][0] and boxes[-1][2] <= x1
+
+
+def test_ocr_narrow_det_guard_aspect_ratio_lock_and_pkg_version(monkeypatch):
+    """narrow_det_guard 须满足宽高比 >= 3.0；last_full_timing 在锁内清空；_pkg_version 无 dist-info 时回退模块属性。"""
+    import lolhex.vision.ocr as ocr_mod
+    from importlib.metadata import PackageNotFoundError
+
+    # 1) 宽高比守卫边界验证
+    ocr = object.__new__(ocr_mod.OCR)
+    ocr._lock = threading.Lock()
+    seen_limits = []
+
+    class FakeDet:
+        limit_type = "min"
+        limit_side_len = 736
+
+    class FakeEngine:
+        text_det = FakeDet()
+
+        def __call__(self, img, **kwargs):
+            seen_limits.append(self.text_det.limit_type)
+            return SimpleNamespace(boxes=None, txts=None, scores=None, elapse_list=None)
+
+    ocr._engine = FakeEngine()
+    # (500, 1200)：放大后 1200*(736/500)=1766 > 1600，但宽高比 2.4 < 3.0 -> 不触发
+    ocr.detect(np.zeros((500, 1200, 3), np.uint8))
+    # (100, 299)：宽高比 2.99 < 3.0 -> 不触发
+    ocr.detect(np.zeros((100, 299, 3), np.uint8))
+    # (100, 300)：宽高比 3.0 >= 3.0 且 300*7.36=2208 > 1600 -> 触发 max 并恢复 min
+    ocr.detect(np.zeros((100, 300, 3), np.uint8))
+    assert seen_limits == ["min", "min", "max"]
+    assert ocr._engine.text_det.limit_type == "min"
+
+    # 2) detect_prioritized 须在拿到 _lock 后才清空 last_full_timing
+    ocr2 = object.__new__(ocr_mod.OCR)
+    ocr2._lock = threading.Lock()
+    ocr2._engine = SimpleNamespace(
+        load_img=lambda x: x, preprocess_img=lambda x: x,
+        detect_and_crop=lambda *a: None, recognize_txt=lambda x: x, text_score=0.5,
+    )
+    ocr2._regions = lambda img: ([], [], 0.02)
+    ocr2.last_full_timing = {"det_s": 0.9, "rec_s": 0.1}
+    entered = threading.Event()
+    done = threading.Event()
+
+    def run_priority():
+        entered.set()
+        ocr2.detect_prioritized(np.zeros((100, 200, 3), np.uint8), lambda b: [], lambda l, p: False)
+        done.set()
+
+    with ocr2._lock:
+        t = threading.Thread(target=run_priority)
+        t.start()
+        assert entered.wait(2.0)
+        # 给子线程一点时间到达 with self._lock 处，确认未在锁外清空 last_full_timing
+        done.wait(0.05)
+        assert ocr2.last_full_timing == {"det_s": 0.9, "rec_s": 0.1}
+    t.join(2.0)
+    assert done.is_set() and ocr2.last_full_timing == {"det_s": 0.02, "rec_s": 0.0}
+
+    # 3) _pkg_version 在无 dist-info（PackageNotFoundError）时回退读取模块 / _version
+    monkeypatch.setattr(ocr_mod, "version", lambda pkg: (_ for _ in ()).throw(PackageNotFoundError(pkg)))
+    assert ocr_mod._pkg_version("onnxruntime") != "unknown"
+    try:
+        import rapidocr  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        assert ocr_mod._pkg_version("rapidocr") != "unknown"
+    assert ocr_mod._pkg_version("nonexistent_package_for_test_xyz") == "unknown"
+
+
+def test_monitor_scale_hwnd_rect_clamp_and_mock_compat(monkeypatch):
+    """monitor_scale 优先按 hwnd 取 DPI、其次按 rect 取显示器 DPI、夹紧至 [0.5, 4.0]、兼容 SimpleNamespace mock。"""
+    big_hwnd = 0x00000001_00004321
+    calls = []
+
+    def get_dpi_for_window(h):
+        calls.append(("hwnd", h))
+        return 144
+
+    def monitor_from_point(pt, flags):
+        calls.append(("mfp", pt.x, pt.y, flags))
+        return 0x10001
+
+    def get_dpi_for_monitor(hmon, dpi_type, dx_ref, dy_ref):
+        calls.append(("gdm", hmon, dpi_type))
+        dx_ref._obj.value = 120
+        dy_ref._obj.value = 120
+        return 0
+
+    user32_mock = SimpleNamespace(GetDpiForWindow=get_dpi_for_window, MonitorFromPoint=monitor_from_point)
+    shcore_mock = SimpleNamespace(GetDpiForMonitor=get_dpi_for_monitor)
+    monkeypatch.setattr(win_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(
+        win_mod, "ctypes",
+        SimpleNamespace(windll=SimpleNamespace(user32=user32_mock, shcore=shcore_mock)),
+    )
+
+    # 1) hwnd 非 0：优先 GetDpiForWindow，且不污染 mock 函数属性
+    assert win_mod.monitor_scale(Rect(0, 0, 1920, 1080), hwnd=big_hwnd) == pytest.approx(1.5)
+    assert calls == [("hwnd", big_hwnd)]
+    assert not hasattr(user32_mock.GetDpiForWindow, "argtypes")
+    assert not hasattr(shcore_mock.GetDpiForMonitor, "argtypes")
+
+    # 2) hwnd=0 + rect 非空：走 MonitorFromPoint(中心点, MONITOR_DEFAULTTONEAREST=2) + GetDpiForMonitor
+    calls.clear()
+    assert win_mod.monitor_scale(Rect(1920, 0, 1920, 1080)) == pytest.approx(1.25)
+    assert calls == [("mfp", 2880, 540, 2), ("gdm", 0x10001, 0)]
+
+    # 3) hwnd 路径失败/返回 0 时平滑降级至 rect 路径
+    user32_mock.GetDpiForWindow = lambda h: 0
+    assert win_mod.monitor_scale(Rect(1920, 0, 1920, 1080), hwnd=big_hwnd) == pytest.approx(1.25)
+
+    # 4) 夹紧边界 [0.5, 4.0] 与异常兜底 1.0
+    user32_mock.GetDpiForWindow = lambda h: 24
+    assert win_mod.monitor_scale(hwnd=big_hwnd) == 0.5
+    user32_mock.GetDpiForWindow = lambda h: 600
+    assert win_mod.monitor_scale(hwnd=big_hwnd) == 4.0
+    user32_mock.GetDpiForWindow = lambda h: (_ for _ in ()).throw(OSError("boom"))
+    assert win_mod.monitor_scale(hwnd=big_hwnd) == 1.0
+    assert win_mod.monitor_scale() == 1.0
+
+    # 5) 非 Windows 返回 1.0
+    monkeypatch.setattr(win_mod, "IS_WINDOWS", False)
+    assert win_mod.monitor_scale(Rect(0, 0, 1920, 1080), hwnd=big_hwnd) == 1.0
+
+    # 6) 真实 Windows 环境下返回合法倍数且真实 WinDLL 具备指针宽度签名
+    monkeypatch.undo()
+    if win_mod.IS_WINDOWS:
+        scale = win_mod.monitor_scale(Rect(0, 0, 1920, 1080))
+        assert 0.5 <= scale <= 4.0
+        assert ctypes.windll.user32.MonitorFromPoint.restype is wintypes.HMONITOR

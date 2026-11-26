@@ -171,6 +171,7 @@ class Engine:
     def stop(self) -> None:
         self._stop.set()
         self._data_wake.set()
+        self._rescan.set()
 
     def cloud_changed(self) -> None:
         """收到云控后让后台重算资料到期时间，不能继续等待旧的长间隔。"""
@@ -253,6 +254,10 @@ class Engine:
         if self._detector:
             with getattr(self._detector, "_track_lock", nullcontext()):
                 self._detector._last_fp = None
+                if hasattr(self._detector, "_idle_read_at"):
+                    self._detector._idle_read_at = float("-inf")
+                if hasattr(self._detector, "_idle_slots"):
+                    self._detector._idle_slots.clear()
         self._rescan.set()
 
     def set_game_lang(self, lang: str) -> None:
@@ -262,6 +267,10 @@ class Engine:
         self._cs_memo = None
         if self._detector:
             self._detector.set_matcher(self._augment_matcher())
+            augments = self.store.augments
+            self._augment_tables_revision = (
+                augments, cloud.get()["augments"], self.settings.game_lang, self.settings.match_threshold
+            )
         self.rescan()
         log.info("游戏语言：%s", self.settings.game_lang)
 
@@ -284,7 +293,12 @@ class Engine:
             rarity_rules = cloud.get()["augments"]["rarity_fix"]
             band = (self.store.effective_band() if hasattr(self.store, "effective_band")
                     else getattr(self.store, "band", None))
-            key = (hid, snapshot, dataset, rarity_rules, band, self.settings.smoothing_games)
+            key = (
+                hid,
+                id(snapshot), getattr(snapshot, "revision", None), getattr(snapshot, "origin", None),
+                id(dataset), getattr(dataset, "revision", None),
+                rarity_rules, band, self.settings.smoothing_games,
+            )
             if self._panel_cache[0] == hid and self._panel_cache[1] and getattr(self, "_panel_key", None) == key:
                 return self._panel_cache[1]
             p = hero_panel(self.store, hid, self.settings.smoothing_games,
@@ -314,6 +328,11 @@ class Engine:
             if hasattr(self.store, "sync_every_s"):
                 self.store.sync_every_s = every
             wait_s = max(600.0, min(self.settings.refresh_hours * 3600 / 4, every / 2))
+            data_due_fn = getattr(self.store, "seconds_until_data_check", None)
+            if callable(data_due_fn):
+                data_due = data_due_fn()
+                if data_due is not None:
+                    wait_s = max(1.0, min(wait_s, data_due))
             official = getattr(self.store, "official", None)
             if official is not None:
                 due = official.seconds_until_check()
@@ -813,7 +832,9 @@ class Engine:
                         # 用错布局只能读到半截名字。核对没找到卡不算这组关闭。
                         verify_layout = False
                         last_full = now
+                        started = time.monotonic()
                         offer = self._observed_scan(det, rect, full=True, reason="layout", hwnd=hwnd)
+                        next_full = self._full_gap_end(started)
                         if offer is not None and not self._scan_discarded:
                             proven = (rect.width, rect.height)
                         ran = offer is not None
@@ -875,6 +896,8 @@ class Engine:
                             if hold:
                                 offer = None  # 下一轮整块核对后再出推荐
                     elif forced or now - last_full >= self.settings.bootstrap_interval_s * self.settings.speed_factor:
+                        if forced:
+                            verify_layout = False
                         last_full = now
                         offer = self._observed_scan(det, rect, full=True,
                             reason="manual" if forced else "bootstrap", check_blank=True, hwnd=hwnd)
@@ -883,7 +906,7 @@ class Engine:
                     empty_runs = 0
                     log.exception("识别异常")
                 self._set_vision(status="scanning", calibrated=det.confirmed_for(rect.width, rect.height))
-                if ran and getattr(self, "_scan_discarded", False):
+                if getattr(self, "_scan_discarded", False):
                     # 不把“旧画面被丢弃”累计成三次读空，也不再用旧客户区触发整块兜底。
                     visible, misses, proven, layout_checked, verify_layout = False, 0, None, None, False
                     last_full = last_strip = 0.0
@@ -929,11 +952,14 @@ class Engine:
         # 在途全扫描可能已写入定位；只失效内存，不删磁盘上的。磁盘上那份只在画面仍有效时才写，
         # 是本机确认过的位置：换回它，和刚启动时一样。以前置空后下一局先用默认位置，默认位置对不上的
         # 电脑（改过游戏界面缩放等）会整局每 3 秒整块扫描一次，直到再认出一组三选一。云控 calib_restore 可关
-        det.clear_tracking()
-        with getattr(det, "_track_lock", nullcontext()):
-            det.calibration = None
-        restore = getattr(det, "restore_calibration", None)
-        restored = bool(restore and getattr(getattr(self, "settings", None), "calib_restore", True) and restore())
+        restored = False
+        if det is not None:
+            det.clear_tracking()
+            restore = getattr(det, "restore_calibration", None)
+            restored = bool(restore and getattr(getattr(self, "settings", None), "calib_restore", True) and restore())
+            if not restored:
+                with getattr(det, "_track_lock", nullcontext()):
+                    det.calibration = None
         with self._lock:
             current = self.state.get("offer")
             if context[0] == getattr(self, "_scan_epoch", 0) or (current or {}).get("_scan_context") == context:
@@ -1166,7 +1192,13 @@ class Engine:
             ev = recommend.evaluate(self.store, hid, slots, self.settings.smoothing_games)
         context = offer.get("_scan_context")
         if context and (invalid := self._scan_invalid_reason(context)):
-            self._discard_scan(self._detector, context, invalid)
+            if next_offer is not None:
+                self._discard_scan(self._detector, context, invalid)
+            else:
+                # 非视觉线程重算发现窗口/对局已过期：仅清理内存中的过期卡片，不跨线程污染 _scan_discarded 或同步读盘
+                with self._lock:
+                    if self.state.get("offer") is previous:
+                        self.state.update(offer=None, evaluation=None)
             return None
         with self._lock:
             # 后台重算期间可能已结束对局、换英雄或刷新卡片，不能覆盖新状态。

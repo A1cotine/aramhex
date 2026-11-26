@@ -70,10 +70,11 @@ TRIAL_S = 3.0
 
 
 def _band(W: int, H: int) -> tuple[int, int, int, int]:
-    """整块扫描的区域（像素）。16:9 及更宽照旧；4:3 这类窄屏四选一两边的卡贴近画面边缘，
-    左右放宽到能盖住最外侧标题（卡心离中线 1.5 个卡距，再留约 0.1 个窗口高度给长名字）。"""
-    half = min(0.5, (1.5 * CARD_SPACING_H + 0.11) * H / max(1, W))
-    bx0, bx1 = min(BAND[0], 0.5 - half), max(BAND[2], 0.5 + half)
+    """整块扫描的区域（像素）。游戏界面按高度缩放并水平居中：
+    16:9 保持原 BAND（0.12..0.88）；4:3 等窄屏自动向外放宽盖住四选一外侧卡；
+    21:9 / 32:9 等超宽屏按高度比例对称收窄至中间卡片区，不再截取大量两侧背景并保持标题字高。"""
+    half = min(0.5, max(0.38 * 16 / 9, 1.5 * CARD_SPACING_H + 0.11) * H / max(1, W))
+    bx0, bx1 = 0.5 - half, 0.5 + half
     return int(bx0 * W), int(BAND[1] * H), int(bx1 * W), int(BAND[3] * H)
 
 
@@ -261,6 +262,8 @@ class AugmentDetector:
         self._cells, self._pending = [None] * n, [None] * n
         self._stable = None
         self._low_match_reads = 0
+        self._garbled_reads = 0
+        self._garbled_since = 0.0
         self._group_target = None
         self._group_counts = [0] * n
         if clear_idle:
@@ -339,19 +342,22 @@ class AugmentDetector:
                         and (self._last_window.width, self._last_window.height) == (w, h)
                         and len(self._cells) == cur.count):
                     self._idle_slots[cur.count] = (
-                        self._last_fp, self._last_window, self._cells, self._idle_read_at
+                        self._last_fp, self._last_window, self._cells, self._idle_read_at,
+                        self._garbled_reads, self._garbled_since,
                     )
                 self.calibration = other
                 slot = self._idle_slots.get(other.count)
                 restored = False
                 if slot is not None:
-                    s_fp, s_win, s_cells, s_at = slot
+                    s_fp, s_win, s_cells, s_at, s_garbled, s_garbled_since = slot
                     if (s_win is not None and (s_win.width, s_win.height) == (w, h)
                             and isinstance(s_cells, list) and len(s_cells) == other.count):
                         self._last_fp = s_fp
                         self._last_window = s_win
                         self._cells = s_cells
                         self._idle_read_at = s_at
+                        self._garbled_reads = s_garbled
+                        self._garbled_since = s_garbled_since
                         self._last_result = None
                         self._stable = None
                         self._pending = [None] * other.count
@@ -427,6 +433,8 @@ class AugmentDetector:
             before = self._n()
             self._trial_from = None
             self._idle_slots.clear()
+            self._garbled_reads = 0
+            self._garbled_since = 0.0
             self.calibration = self._load_calibration()
             if self._n() != before:
                 self._layout_changed()
@@ -450,6 +458,7 @@ class AugmentDetector:
             self._pending = [None] * self._n()
             self._low_match_reads = 0
             self._garbled_reads = 0
+            self._garbled_since = 0.0
             self._group_target = None
             self._group_counts = [0] * self._n()
             self._alternating = False
@@ -470,6 +479,7 @@ class AugmentDetector:
     def clear_layout_suspect(self) -> None:
         with self._track_lock:
             self._garbled_reads = 0
+            self._garbled_since = 0.0
 
     def set_matcher(self, matcher: NameMatcher) -> None:
         with self._track_lock:
@@ -544,6 +554,8 @@ class AugmentDetector:
                 self._stable = None
                 self._pending = [None] * self._n()
                 self._low_match_reads = 0
+                self._garbled_reads = 0
+                self._garbled_since = 0.0
                 self._group_target = None
                 self._group_counts = [0] * self._n()
 
@@ -561,6 +573,8 @@ class AugmentDetector:
             self._stable = None
             self._pending = [None] * self._n()
             self._low_match_reads = 0
+            self._garbled_reads = 0
+            self._garbled_since = 0.0
             self._group_target = None
             self._group_counts = [0] * self._n()
         if self.calib_path and self.calib_path.exists():
@@ -920,6 +934,8 @@ class AugmentDetector:
         self._idle_slots.clear()
         self._cells = [None] * self._n()
         self._low_match_reads = 0
+        self._garbled_reads = 0
+        self._garbled_since = 0.0
         self._save_calibration()
         log.info("已校准%s标题位置：%s @ %dx%d", "四选一" if candidate.count == 4 else "三选一", boxes, W, H)
         return True
@@ -974,6 +990,8 @@ class AugmentDetector:
 
     def check_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
         """strip 为 strip_rect 截图。画面没变化时直接复用上次结果。"""
+        if strip is None or strip.size == 0:
+            return None
         now = time.monotonic()
         with self._track_lock:
             if self._trial_from is not None and now - self._trial_at >= TRIAL_S:
@@ -1033,27 +1051,17 @@ class AugmentDetector:
                         self.cost["strip_cache"] += 1
                         log.debug("海克斯OCR source=cache observation=%d", self._observation)
                         return replace(self._last_result, source="cache") if self._last_result else None
-        with self._track_lock:
-            if self._last_window != win:
-                if self._last_window is not None or any(slot[1] != win for slot in self._idle_slots.values()):
-                    self._idle_slots.clear()
-                self._cells = [None] * self._n()
-                self._low_match_reads = 0
-            self._last_fp = fp
-            self._last_window = win
         t0, c0 = time.perf_counter(), time.thread_time()
         try:
-            result = self._read_strip(strip, win)
-            with self._track_lock:
-                if self._last_window == win:
-                    self._idle_read_at = time.monotonic()
-            return result
+            return self._read_strip(strip, win, fp)
         finally:
             self.cost["strip"] += 1
             self.cost["strip_s"] += time.perf_counter() - t0
             self.cost["strip_cpu"] += time.thread_time() - c0
 
-    def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
+    def _read_strip(self, strip: np.ndarray, win: Rect, fp: np.ndarray | None = None) -> Offer | None:
+        if strip is None or strip.size == 0:
+            return None
         # 一次性锁内快照全部可变状态：OCR 推理在锁外执行，循环内只读快照，提交时再持锁校验。
         with self._track_lock:
             calibration = self.calibration
@@ -1063,6 +1071,16 @@ class AugmentDetector:
             color_check = self._color_check
             rarities = dict(self._rarities) if self._rarities else {}
             pb, region = self._strip_geometry(calibration, win, bool(rarities))
+            sx, sy = region.left - win.left, region.top - win.top
+            crops = [strip[max(0, y0 - sy):max(0, y1 - sy), max(0, x0 - sx):max(0, x1 - sx)] for x0, y0, x1, y1 in pb]
+            if any(c.size == 0 or c.shape[0] < max(1, (y1 - y0) // 2) or c.shape[1] < max(1, (x1 - x0) // 2)
+                   for c, (x0, y0, x1, y1) in zip(crops, pb)):
+                return None  # 3↔4 并发切换或严重截断短图：不进入 fingerprint/OCR，也不污染跟踪状态
+            if self._last_window != win:
+                if self._last_window is not None or any(slot[1] != win for slot in self._idle_slots.values()):
+                    self._idle_slots.clear()
+                self._cells = [None] * len(pb)
+                self._low_match_reads = 0
             cells_ref = self._cells
             cells = list(cells_ref)
             if len(cells) != len(pb):
@@ -1077,12 +1095,10 @@ class AugmentDetector:
             group_target = list(self._group_target) if self._group_target is not None else None
             low_match_reads = self._low_match_reads
             has_last_result = self._last_result is not None
-        sx, sy = region.left - win.left, region.top - win.top
         frame_rarities: list[str | None] | None = None
         slots: list[str | None] = []
         texts, scores, boxes, fresh = [], [], [], []
         now = time.monotonic()
-        crops = [strip[max(0, y0 - sy):max(0, y1 - sy), max(0, x0 - sx):max(0, x1 - sx)] for x0, y0, x1, y1 in pb]
         fingerprints = [fingerprint(crop) for crop in crops]
         changed = [old is None or fp_changed(old["fp"], fp)
                    for old, fp in zip(cells, fingerprints)]
@@ -1146,10 +1162,13 @@ class AugmentDetector:
         # 检查和写回放在同一把锁里：clear_tracking 也拿这把锁，检查通过后不会再被清空
         with self._track_lock:
             if (self._cells is not cells_ref or self._pending is not pending_ref
-                    or self.calibration is not calibration):
-                return None  # 读的时候布局或跟踪状态变了：这一轮的结果作废
+                    or self.calibration is not calibration or self.matcher is not matcher):
+                return None  # 读的时候布局、匹配器或跟踪状态变了：这一轮的结果作废
             self._cells = cells
             self._pending = pending
+            self._last_fp = fp if fp is not None else fingerprint(strip)
+            self._last_window = win
+            self._idle_read_at = time.monotonic()
             if any(fresh):
                 self._observation += 1
             offer = Offer(slots, texts, scores, boxes, padded=True, source="strip", observation=self._observation)
@@ -1166,6 +1185,7 @@ class AugmentDetector:
                              GARBLED_READS, texts, len(pb))
             elif any(fresh):
                 self._garbled_reads = 0
+                self._garbled_since = 0.0
             if self.calibration.guess and offer.matched() == len(pb):
                 self.calibration.guess = False  # 默认位置在本机对上了，存下来
                 self._save_calibration()
