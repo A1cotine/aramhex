@@ -46,6 +46,8 @@ packaging/             PyInstaller、Inno Setup、打包脚本
 
 ## 测试
 
+要用一组标注截图检查整帧 OCR 的准确率和耗时，见[离线识别回归](recognition-benchmark.md)。
+
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
 .venv\Scripts\python -m pytest
@@ -54,6 +56,10 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 测试不联网（`conftest.py` 的 `no_network`）。需要 HTTP 的测试在本机起临时服务。
 
 ## 打包
+
+对比帧时间或交付日用测试包时使用 `-TestTag test.N -NoDebugMarker`：保留可区分的版本号，但不随包放置 `debug.txt`。程序仍尊重用户自己设置的调试标记。
+
+发布流程在生成安装包后、推送更新前执行 `packaging/test-installer.ps1`。它只在新建测试目录及独立的每用户卸载标识下安装，校验覆盖升级、全量安装包降级、配置保留、真实 EXE 的 Qt/OCR，以及卸载不会终止其他目录的同名程序。默认用同一载荷测试安装层的版本变化；传 `-PreviousPayload` 和对应 `-PreviousVersion` 可用真正的旧版载荷做对照。`/NOAUTOSTART=1` 允许静默安装后不启动，默认行为不变。失败报告保留在测试目录。此测试不替代增量更新失败回滚测试。
 
 需要 Inno Setup 6（`winget install --id JRSoftware.InnoSetup -e`）：
 
