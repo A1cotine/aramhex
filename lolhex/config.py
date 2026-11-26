@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -17,6 +18,41 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+
+_ORIG_PATH_WRITE_TEXT = Path.write_text
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """原子写文本：同目录唯一临时文件 + flush/fsync + Windows PermissionError 最多 3 次重试替换；失败清理临时文件。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        if type(tmp).write_text is not _ORIG_PATH_WRITE_TEXT:
+            tmp.write_text(text, encoding="utf-8")
+            if tmp.exists():
+                with open(tmp, "r+b") as f:
+                    f.flush()
+                    os.fsync(f.fileno())
+        else:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+        for attempt in range(4):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 APP_DIR_NAME = "AramHex"
 # 默认不注册游戏快捷键；系统占用检查无法发现游戏内部的录像等键位。
@@ -225,14 +261,84 @@ class Settings:
         s.extra = {k: v for k, v in data.items() if k not in known and k not in REMOVED}
         if not isinstance(s.user_set, list):
             s.user_set = []
+        else:
+            s.user_set = [k for k in s.user_set if isinstance(k, str)]
         # 1.1.6 试用版曾自动绑定 F8。仅撤掉未主动设置的旧默认，保留自定义和禁用值。
         # 放在旧配置的 user_set 推断之前，避免把旧默认误判成玩家自定义。
         hotkey_migrated = s.overlay_hotkey == "Ctrl+Shift+F8" and "overlay_hotkey" not in s.user_set
         if hotkey_migrated:
             s.overlay_hotkey = DEFAULT_OVERLAY_HOTKEY
+        dflt = cls()
+        if s.data_band == "top":
+            s.data_band = "high"  # 1.1.1 去掉「顶尖」，和「高分」合成「前 5%」
+        # 字段类型与安全范围清洗：非法值回退默认值并记 warning，防止脏配置导致运行期崩溃或死循环
+        for name, lo in (
+            ("scan_interval_ms", 1),
+            ("idle_scan_ms", 1),
+            ("garbled_rescan_max", 0),
+            ("low_match_reads", 1),
+            ("smoothing_games", 0),
+        ):
+            v = getattr(s, name)
+            ok = (not isinstance(v, bool)
+                  and (isinstance(v, int) or (isinstance(v, float) and math.isfinite(v) and v.is_integer()))
+                  and int(v) >= lo)
+            if ok:
+                setattr(s, name, int(v))
+            else:
+                log.warning("设置项 %s=%r 无效，回退默认值 %r", name, v, getattr(dflt, name))
+                setattr(s, name, getattr(dflt, name))
+        for name, lo, gt_zero, hi in (
+            ("refresh_hours", None, True, None),
+            ("bootstrap_interval_s", None, True, None),
+            ("fallback_scan_s", None, True, None),
+            ("fallback_proven_s", None, True, None),
+            ("fallback_first_s", None, True, None),
+            ("garbled_rescan_s", None, True, None),
+            ("full_scan_gap_x", 0.0, False, None),
+            ("auto_idle_factor", 0.0, False, None),
+            ("recheck_seconds", None, True, None),
+            ("pending_seconds", None, True, None),
+            ("active_hold_s", 0.0, False, None),
+            ("match_threshold", 0.0, False, 100.0),
+        ):
+            v = getattr(s, name)
+            ok = (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+                  and (not gt_zero or float(v) > 0.0)
+                  and (lo is None or float(v) >= lo)
+                  and (hi is None or float(v) <= hi))
+            if ok:
+                setattr(s, name, float(v))
+            else:
+                log.warning("设置项 %s=%r 无效，回退默认值 %r", name, v, getattr(dflt, name))
+                setattr(s, name, getattr(dflt, name))
+        for name in ("check_data_updates", "vision_eco", "vision_no_throttle",
+                     "group_confirm", "calib_restore", "scan_when_mode_unknown", "seen_welcome"):
+            v = getattr(s, name)
+            if not isinstance(v, bool):
+                log.warning("设置项 %s=%r 无效，回退默认值 %r", name, v, getattr(dflt, name))
+                setattr(s, name, getattr(dflt, name))
+        for name in ("riot_id", "seen_notice", "last_version"):
+            v = getattr(s, name)
+            if not isinstance(v, str):
+                log.warning("设置项 %s=%r 无效，回退默认值 %r", name, v, getattr(dflt, name))
+                setattr(s, name, getattr(dflt, name))
+        for name, choices in (
+            ("vision_priority", {"normal", "below_normal", "lowest"}),
+            ("color_check", {"log", "reject", "off"}),
+            ("overlay_corner", {"top-right", "top-left"}),
+            ("badge_position", {"top", "bottom"}),
+            ("data_band", {"", "casual", "mid", "high"}),
+        ):
+            v = getattr(s, name)
+            if not isinstance(v, str) or v not in choices:
+                log.warning("设置项 %s=%r 无效，回退默认值 %r", name, v, getattr(dflt, name))
+                setattr(s, name, getattr(dflt, name))
+        if not isinstance(s.my_rank, dict):
+            log.warning("设置项 my_rank=%r 无效，回退空字典", s.my_rank)
+            s.my_rank = {}
         if data and "user_set" not in data:
             # 1.1.0 以前的设置文件没记谁改过：和默认值不一样的就当玩家自己改的，云控改默认值时不碰
-            dflt = cls()
             s.user_set = [f.name for f in fields(cls) if f.name in data and f.name not in ("extra", "user_set")
                           and getattr(s, f.name) != getattr(dflt, f.name)]
         s.fresh_install = not data and not broken  # 没有设置文件：第一次装（用来区分「刚安装」和「刚更新」）
@@ -296,10 +402,8 @@ class Settings:
             data.update(extra)
             text = json.dumps(data, ensure_ascii=False, indent=2)
             try:
-                # 先写临时文件再换过去：两个线程同时存、或者写到一半断电，都不会留下写坏的设置文件
-                tmp = path.with_name(path.name + ".tmp")
-                tmp.write_text(text, encoding="utf-8")
-                os.replace(tmp, path)
+                # 先写唯一临时文件并 fsync 再换过去：两个线程同时存、或者写到一半断电，都不会留下写坏的设置文件
+                atomic_write_text(path, text)
                 return True
             except OSError as e:
                 logging.getLogger(__name__).warning("设置文件写不进去：%s", e)

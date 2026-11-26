@@ -68,9 +68,11 @@ def check_site(current: str, timeout: float = 6, url: str = SITE_LATEST) -> dict
         return None
     s = j.get("setup") or {}
     sha = str(s.get("sha256") or "").lower()
-    ok = bool(FILE_RE.match(str(s.get("name") or "")) and re.fullmatch(r"[0-9a-f]{64}", sha) and s.get("url"))
+    setup_url = s.get("url")
+    ok = bool(FILE_RE.match(str(s.get("name") or "")) and re.fullmatch(r"[0-9a-f]{64}", sha)
+              and isinstance(setup_url, str) and setup_url.startswith("https://"))
     return {"version": version, "file": s.get("name") if ok else None, "sha256": sha if ok else None,
-            "size": s.get("size") if ok else None, "url": s.get("url") if ok else None,
+            "size": s.get("size") if ok else None, "url": setup_url if ok else None,
             "notes": str(j.get("notes") or "").strip()[:600], "page": RELEASES_PAGE, "mirror": not ok}
 
 
@@ -246,24 +248,27 @@ def download(info: dict, progress=None, folder: Path | None = None, slow_bps: fl
     h = hashlib.sha256()
     done = 0
     start = time.monotonic()
-    with requests.get(info["url"], stream=True, timeout=(15, 30), headers=cloud.headers(info["url"])) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("Content-Length") or info.get("size") or 0)
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(1 << 20):
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-                spent = time.monotonic() - start
-                if slow_bps and spent >= slow_after_s and done / spent < slow_bps and done < total:
-                    f.close()
-                    dest.unlink(missing_ok=True)
-                    raise SlowDownload(f"下载太慢（{done / spent / 1024:.0f}KB/s）")
-    if h.hexdigest() != info["sha256"]:
+    try:
+        with requests.get(info["url"], stream=True, timeout=(15, 30), headers=cloud.headers(info["url"])) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+                    spent = time.monotonic() - start
+                    if slow_bps and spent >= slow_after_s and done / spent < slow_bps and (total == 0 or done < total):
+                        raise SlowDownload(f"下载太慢（{done / spent / 1024:.0f}KB/s）")
+        if h.hexdigest() != info["sha256"]:
+            raise ValueError("安装包校验失败（下载不完整或文件被改过）")
+    except BaseException:
         dest.unlink(missing_ok=True)
-        raise ValueError("安装包校验失败（下载不完整或文件被改过）")
+        raise
     return dest
 
 

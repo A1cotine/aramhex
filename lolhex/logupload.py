@@ -18,10 +18,12 @@ import logging
 import os
 import re
 import threading
+from contextlib import nullcontext
+from pathlib import Path
 
 import requests
 
-from . import __version__, cloud
+from . import __version__, cloud, rank
 from .config import app_home
 
 log = logging.getLogger(__name__)
@@ -38,15 +40,18 @@ MAX_TRIES = 5
 
 # 只保留本程序固定诊断事件中的计数/单位，不把任意文本里的数字当作性能数据。
 _DIAGNOSTIC_EVENT = re.compile(
-    r"^(?:推荐状态发布|扫描诊断|这局认字|运行资源|OCR(?:整块|标题)耗时|运行环境)：")
+    r"^(?:推荐状态发布|扫描诊断|这局认字|这局标题优先|这局兜底结果|运行资源|OCR(?:整块|标题)耗时|运行环境)：")
 _LOG_HEADER = re.compile(
     r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} "
     r"(?:DEBUG|INFO|WARNING|ERROR|CRITICAL) lolhex(?:\.[a-z_]+)*: ")
 _DIAGNOSTIC_NUMBER = re.compile(
     r"(?:\b(?:scan|observation|capture|work|after|total|frame_age)|文本行|输入|逻辑核|"
-    r"可用/总内存|标题间隔|启动扫描间隔|已运行|本程序内存|系统可用/总内存|总计|等待锁|检测|认字)="
+    r"可用/总内存|标题间隔|启动扫描间隔|已运行|本程序内存|系统可用/总内存|总计|等待锁|检测|认字|"
+    r"检测框|实际认字|可成排框|提前完成|重复名字拒绝|同名多处)="
     r"\d+(?:\.\d+)?(?:/\d+)?(?:x\d+)?(?:ms|MB|毫秒|秒|小时)?(?=\s|[；;）)\r\n]|$)"
-    r"|(?:标题条|整块扫描|标题OCR|平均) \d+(?:\.\d+)?(?=\s*(?:次|毫秒))"
+    r"|(?:标题条|整块扫描|标题OCR|平均|matched|no_text|no_row|unmatched|transition|stale|error|blank|confirmed|unconfirmed) "
+    r"\d+(?:\.\d+)?(?=\s*(?:次|毫秒))"
+    r"|(?<=次共 )\d+(?:\.\d+)?(?= 秒)"
     r"|(?<=CPU )\d+(?=）)"
     r"|(?<=峰值)\d+(?=MB)"
     r"|(?<=私有)\d+(?=MB)")
@@ -92,29 +97,33 @@ def apply_verbose(settings, cfg: dict, now: float | None = None) -> bool:
     import time
     now = time.time() if now is None else now
     entries = ((cfg or {}).get("logs") or {}).get("verbose") or []
-    old = settings.extra.get("verbose_seen") if isinstance(settings.extra.get("verbose_seen"), dict) else {}
-    seen = dict(old)
     active = None
-    mine = set()
     ends = []
-    if settings.send_usage and settings.install_id:
-        for e in entries:
-            if isinstance(e, str) and e.startswith(settings.install_id + ":") and TICKET.fullmatch(e.partition(":")[2]):
-                mine.add(e)
-                first = seen.get(e)
-                if not isinstance(first, (int, float)):
-                    first = seen[e] = now
-                if now - first < VERBOSE_HOURS * 3600:
-                    active = e
-                    ends.append(first + VERBOSE_HOURS * 3600)
-    if seen != old:
-        # 云控里还列着的本机单号都留着（删了下次就当新单号重新计时）；其余只留最近 20 条
-        rest = [k for k in seen if k not in mine][-20:]
-        with settings._lock:
+    dirty = False
+    with getattr(settings, "_lock", nullcontext()):
+        old = settings.extra.get("verbose_seen") if isinstance(settings.extra.get("verbose_seen"), dict) else {}
+        seen = dict(old)
+        mine = set()
+        if settings.send_usage and settings.install_id:
+            for e in entries:
+                if isinstance(e, str) and e.startswith(settings.install_id + ":") and TICKET.fullmatch(e.partition(":")[2]):
+                    mine.add(e)
+                    first = seen.get(e)
+                    if not isinstance(first, (int, float)) or isinstance(first, bool):
+                        first = seen[e] = now
+                    if now - first < VERBOSE_HOURS * 3600:
+                        active = e
+                        ends.append(first + VERBOSE_HOURS * 3600)
+        if seen != old:
+            # 云控里还列着的本机单号都留着（删了下次就当新单号重新计时）；其余只留最近 20 条
+            rest = [k for k in seen if k not in mine][-20:]
             settings.extra["verbose_seen"] = {k: v for k, v in seen.items() if k in mine or k in rest}
+            dirty = True
+        debug_mode = bool(getattr(settings, "debug_mode", False))
+    if dirty:
         settings.save()
     _arm(settings, min(ends) - now + 1 if ends else None)
-    verbose = bool(active) or bool(getattr(settings, "debug_mode", False))
+    verbose = bool(active) or debug_mode
     root = logging.getLogger()
     level = logging.DEBUG if verbose else logging.INFO
     if root.level != level:
@@ -143,19 +152,30 @@ def redact(text: str, riot_id: str = "") -> str:
     """去掉日志里能认出人的东西：游戏账号名、Windows 用户名（含路径里的）、计算机名。"""
     names = []
     rid = (riot_id or "").strip()
-    if rid:
-        names += [rid, rid.rpartition("#")[0]]
+    norm_rid = rank.normalize(rid) if rid else ""
+    for cand in dict.fromkeys(c for c in (rid, norm_rid) if c):
+        names.append(cand)
+        if "#" in cand:
+            names.append(cand.rpartition("#")[0].strip())
+        elif "＃" in cand:
+            names.append(cand.rpartition("＃")[0].strip())
     for var in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
         v = os.environ.get(var) or ""
         if len(v) >= 2:
             names.append(v)
+    try:
+        home_name = Path.home().name
+    except (OSError, RuntimeError):
+        home_name = ""
+    if len(home_name) >= 2:
+        names.append(home_name)
     # 用户文件夹名可以带空格：一直到下一个 \ / 引号 或行尾
     text = re.sub(r"(?i)([A-Z]:[\\/]+(?:Users|Documents and Settings)[\\/]+)[^\\/\"'\r\n：]+", r"\1<用户>", text)
     text = re.sub(r"(/(?:home|Users)/)[^/\"'\r\n]+", r"\1<用户>", text)
-    if "#" in rid:
-        text = re.sub(re.escape(rid), "<游戏账号>", text, flags=re.I)
-    # 名字#编号 这种写法（别人的游戏账号也可能出现在日志里）
-    text = re.sub(r"[^\s#：:，,（()）\[\]\"'<>]{1,16}#[0-9A-Za-z]{3,5}(?![0-9A-Za-z])", "<游戏账号>", text)
+    for cand in dict.fromkeys(c for c in (rid, norm_rid) if c and ("#" in c or "＃" in c)):
+        text = re.sub(re.escape(cand), "<游戏账号>", text, flags=re.I)
+    # 名字#编号 这种写法（别人的游戏账号也可能出现在日志里，兼容全角 ＃）
+    text = re.sub(r"[^\s#＃：:，,（()）\[\]\"'<>]{1,16}[#＃][0-9A-Za-z]{3,5}(?![0-9A-Za-z])", "<游戏账号>", text)
     patterns = []
     for name in sorted({n for n in names if n and len(n) >= 2}, key=len, reverse=True):
         # ASCII 名称只匹配完整标识，Win/78 不应破坏 Windows/178ms；中文周围常没有空格。
@@ -199,11 +219,14 @@ def _read_tail(path, limit: int) -> bytes:
 
 def maybe_upload(settings, cfg: dict, timeout: float = 30) -> list[str]:
     """云控点名了本机就上传日志；返回这次传成功的单号。不在主线程调用。"""
-    if not settings.send_usage or not settings.install_id:
-        return []
-    sent = settings.extra.get("logs_sent") if isinstance(settings.extra.get("logs_sent"), list) else []
-    tries = settings.extra.get("logs_tries") if isinstance(settings.extra.get("logs_tries"), dict) else {}
-    todo = [t for t in _tickets(cfg, settings.install_id) if t not in sent and int(tries.get(t) or 0) < MAX_TRIES]
+    with getattr(settings, "_lock", nullcontext()):
+        if not settings.send_usage or not settings.install_id:
+            return []
+        install_id = settings.install_id
+        riot_id = settings.riot_id
+        sent = list(settings.extra.get("logs_sent")) if isinstance(settings.extra.get("logs_sent"), list) else []
+        tries = dict(settings.extra.get("logs_tries")) if isinstance(settings.extra.get("logs_tries"), dict) else {}
+    todo = [t for t in _tickets(cfg, install_id) if t not in sent and int(tries.get(t) or 0) < MAX_TRIES]
     url = str(((cfg or {}).get("logs") or {}).get("url") or "")
     if not todo or not cloud.own(url):
         return []
@@ -216,13 +239,13 @@ def maybe_upload(settings, cfg: dict, timeout: float = 30) -> list[str]:
         except OSError as e:
             log.info("读不到日志，不上传：%s", e)
             return []
-        body = gzip.compress(redact(text, settings.riot_id).encode("utf-8"))
+        body = gzip.compress(redact(text, riot_id).encode("utf-8"))
         failed = {}
         for t in todo:
             try:
                 r = requests.post(url, data=body, timeout=timeout,
                                   headers=cloud.headers(url, **{"Content-Type": "application/gzip",
-                                                                "X-AramHex-Id": settings.install_id,
+                                                                "X-AramHex-Id": install_id,
                                                                 "X-AramHex-Ticket": t.partition(":")[2],
                                                                 "X-AramHex-Version": __version__}))
             except requests.RequestException as e:
@@ -239,9 +262,19 @@ def maybe_upload(settings, cfg: dict, timeout: float = 30) -> list[str]:
                 log.info("上传日志失败（%s），下次再试", r.status_code)
                 failed[t] = int(tries.get(t) or 0) + 1
         if done or failed:
-            with settings._lock:  # 界面线程也会改设置、存设置
-                settings.extra["logs_sent"] = (sent + done)[-20:]
-                settings.extra["logs_tries"] = {**{k: v for k, v in tries.items() if k not in done}, **failed}
+            with getattr(settings, "_lock", nullcontext()):  # 界面线程也会改设置、存设置；锁内重读最新值合并去重，消除 lost update
+                cur_sent = list(settings.extra.get("logs_sent")) if isinstance(settings.extra.get("logs_sent"), list) else []
+                cur_tries = dict(settings.extra.get("logs_tries")) if isinstance(settings.extra.get("logs_tries"), dict) else {}
+                merged_sent = list(dict.fromkeys(cur_sent + done))[-20:]
+                done_set = set(merged_sent) | set(done)
+                merged_tries = {k: v for k, v in cur_tries.items() if k not in done_set}
+                for k, v in failed.items():
+                    if k not in done_set:
+                        prev = cur_tries.get(k)
+                        prev_n = int(prev) if isinstance(prev, (int, float)) and not isinstance(prev, bool) else 0
+                        merged_tries[k] = max(prev_n, v)
+                settings.extra["logs_sent"] = merged_sent
+                settings.extra["logs_tries"] = merged_tries
             settings.save()
     finally:
         _lock.release()

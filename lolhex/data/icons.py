@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import os
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -51,6 +52,7 @@ class IconCache:
         # Only successfully decoded bundled keys enter this set (bounded by the
         # reviewed snapshot). Compare cached bytes once per process, not per paint.
         self._bundled_ready: set[tuple[str, str]] = set()
+        self._bundled_paths: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="icons")
 
@@ -58,16 +60,27 @@ class IconCache:
         """本地图标路径（给 Qt 富文本 <img> 用），还没有就后台下载并返回 None。"""
         if not key:
             return None
-        path = self.folder / kind / f"{key}.png"
-        bundled_key = (kind, str(key))
-        if not self.allow_network and bundled_key not in self._bundled_ready:
-            changed = self._unpack(kind, str(key), path)
-            if changed is not None:
-                self._bundled_ready.add(bundled_key)
-                if changed:
-                    self.version += 1
+        skey = str(key)
+        bundled_key = (kind, skey)
+        if not self.allow_network:
+            cached = self._bundled_paths.get(bundled_key)
+            if cached is not None:
+                return cached
+            path = self.folder / kind / f"{skey}.png"
+            if bundled_key not in self._bundled_ready:
+                changed = self._unpack(kind, skey, path)
+                if changed is not None:
+                    posix = path.as_posix()
+                    with self._lock:
+                        self._bundled_ready.add(bundled_key)
+                        self._bundled_paths[bundled_key] = posix
+                        if changed:
+                            self.version += 1
+                    return posix
+            return path.as_posix() if path.exists() else None
+        path = self.folder / kind / f"{skey}.png"
         if not path.exists():
-            self._unpack(kind, str(key), path)
+            self._unpack(kind, skey, path)
         fresh = path.exists() and time.time() - path.stat().st_mtime < MAX_AGE_S
         if not fresh and url and self.allow_network:
             self._fetch(path, url)
@@ -78,18 +91,24 @@ class IconCache:
         blob = (bundled_icons().get(kind) or {}).get(key)
         if not blob:
             return None
+        tmp: Path | None = None
         try:
             body = base64.b64decode(blob)
             if path.is_file() and path.read_bytes() == body:
                 return False
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
             tmp.write_bytes(body)
             tmp.replace(path)
             old = time.time() - MAX_AGE_S - 1
             os.utime(path, (old, old))  # 记成过期：能联网时照样下最新的
             return True
         except (OSError, ValueError) as e:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             log.info("内置图标解不出 %s/%s：%s", kind, key, e)
             return None
 
@@ -102,19 +121,25 @@ class IconCache:
         self._pool.submit(self._download, path, url, tag)
 
     def _download(self, path: Path, url: str, tag: str) -> None:
+        tmp: Path | None = None
         try:
             if url.startswith("//"):
                 url = "https:" + url
-            r = http._session.get(url, timeout=15)
+            r = http._get_session().get(url, timeout=(5, 15))
             if r.status_code != 200 or not r.content.startswith(b"\x89PNG"):
                 raise ValueError(f"HTTP {r.status_code}")
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
             tmp.write_bytes(r.content)
             tmp.replace(path)
             with self._lock:
                 self.version += 1
         except Exception as e:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             log.info("图标下载失败 %s：%s", url, e)
             with self._lock:
                 self._failed[tag] = time.time()

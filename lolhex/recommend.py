@@ -50,7 +50,25 @@ def win_text(row: dict) -> str:
         return f"全英雄胜率{row['display_win'] * 100:.1f}% · 本英雄{row.get('games') or 0}局"
     if row.get("basis") == "pbe" and (row.get("games") or 0) < PBE_DISPLAY_MIN_GAMES:
         return f"全英雄胜率{row['pbe_win'] * 100:.1f}% · 本英雄{row.get('games') or 0}局"
-    return f"胜率{row['win'] * 100:.1f}%" if row.get("win") is not None else ""
+    if row.get("win") is not None:
+        return f"胜率{row['win'] * 100:.1f}%"
+    if row.get("win_all") is not None:
+        return f"全体胜率{row['win_all'] * 100:.1f}%"
+    return ""
+
+
+def best_evidence(row: dict, sources: dict) -> str:
+    if row.get("verdict") != "best" or row.get("basis") not in ("hero_win", "global_win"):
+        return ""
+    if row.get("games_all"):
+        scope = (f"分段 {row['games']:,} / 全体 {row['games_all']:,} 局" if row.get("games")
+                 else f"本英雄全体 {row['games_all']:,} 局")
+    elif row.get("games"):
+        scope = ("本英雄" if row["basis"] == "hero_win" else "全英雄") + f" {row['games']:,} 局"
+    else:
+        return ""
+    patch = sources.get("data_patch")
+    return f"{scope} · {patch}" if patch else scope
 
 
 def display_name(aid: str, name: str) -> str:
@@ -188,11 +206,13 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
     provisional = store.provisional_augments() if hasattr(store, "provisional_augments") else {}
     # 排名只在正式服统计的海克斯之间排：测试服的新海克斯不是同一个版本的数据，只显示测试服胜率、不排名；
     # 剔除的不参与。4.0 删掉的海克斯过渡数据里已经去掉，名次的分母跟着变
+    augments = store.augments
     blend = band_blend(store, hero_id, ag, k)
-    rank_src = ({aid: {"win": (ag["sample_win"] + v["delta"] / 100), "games": v["games_all"]} for aid, v in blend.items()}
+    rank_src = ({aid: {"win": max(0.0, min(1.0, ag["sample_win"] + v["delta"] / 100)), "games": v["games_all"]}
+                 for aid, v in blend.items()}
                 if blend is not None else ag_augs)
     ranks_by_win = win_ranks({aid: s for aid, s in rank_src.items() if aid not in provisional and aid not in excluded},
-                             store.augments)
+                             augments)
     base = (ag or {}).get("sample_win")
     if base is None and hero_id:
         base = ((store.ranks.get("heroes") or {}).get(str(hero_id)) or {}).get("win")
@@ -214,7 +234,7 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
             r["reasons"].append("未识别")
             results.append(r)
             continue
-        meta = store.augments.get(aid, {})
+        meta = augments.get(aid, {})
         if not meta.get("name"):
             from .i18n import chinese_augment_name  # 腾讯资料还没有（测试服新海克斯）：用拳头的简中名
             meta = {**meta, "name": chinese_augment_name(aid) or aid}
@@ -266,7 +286,7 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
         # 2) 未识别英雄：所有英雄合计的胜率
         if r["score"] is None and not hero_id:
             g = global_augs.get(aid)
-            if g and g.get("win") and global_mean:
+            if g and g.get("win") is not None and global_mean is not None:
                 d = (g["win"] - global_mean) * 100
                 r.update(win=g["win"], games=g.get("games"), score=round(d, 2), basis="global_win")
                 r["reasons"].append(f"全英雄胜率 {g['win'] * 100:.1f}%，较平均 {d:+.1f}pp")
@@ -295,8 +315,8 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
     for r in results:
         aid = r.get("augment_id")
         g = global_augs.get(aid) or {}
-        if ((store.augments.get(aid) or {}).get("new") and r.get("basis") == "hero_win"
-                and (r.get("games") or 0) < PBE_DISPLAY_MIN_GAMES and g.get("games")
+        if ((augments.get(aid) or {}).get("new") and r.get("basis") == "hero_win"
+                and (r.get("games_all") or r.get("games") or 0) < PBE_DISPLAY_MIN_GAMES and g.get("games")
                 and g.get("win") is not None):
             r.update(display_win_scope="global", display_win=g["win"])
     scored = [r for r in results if r["score"] is not None]
@@ -328,8 +348,6 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
             r["verdict"] = "best"
         elif r.get("thin") == "too_few":
             r["verdict"] = "reroll"
-        elif r.get("thin"):
-            r["verdict"] = "ok"
         elif r["score"] < REROLL_BELOW or r["score"] <= best["score"] - REROLL_GAP:
             r["verdict"] = "reroll"
         else:
@@ -364,5 +382,5 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
         "best_index": best["index"] if best else None,
         "advice": advice,
         "sources": {"tencent_date": (hero or {}).get("date"), "win_source": label,
-                    "data_patch": (ag or {}).get("patch"), "patch": store.static.get("patch")},
+                    "data_patch": (ag if ag else store.ranks).get("patch"), "patch": store.static.get("patch")},
     }
