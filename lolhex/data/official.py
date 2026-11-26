@@ -23,6 +23,7 @@ from urllib.parse import unquote, urlsplit
 import requests
 
 from .. import __version__, cloud
+from ..config import atomic_write_text
 
 log = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
@@ -254,10 +255,7 @@ def _unpack(raw: bytes, manifest: dict) -> dict:
 
 
 def _atomic_json(path: Path, obj: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    temporary.replace(path)
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, sort_keys=True))
 
 
 @dataclass(frozen=True)
@@ -285,7 +283,8 @@ class ManagedOfficial:
         self.session = session or requests.Session()
         self.allow_http_local = allow_http_local
         self.last_error: str | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
         self._last_check: float | None = None
         self._last_sources: tuple[str, ...] | None = None
         self._failed_at: float | None = None
@@ -374,11 +373,12 @@ class ManagedOfficial:
         minutes, sources = self._config()
         if not minutes or not sources:
             return None
-        if sources != self._last_sources:
-            return 0.0
-        now = self.clock()
-        failed = self._failed_at is not None
-        since = self._failed_at if failed else self._last_check
+        with self._lock:
+            if sources != self._last_sources:
+                return 0.0
+            now = self.clock()
+            failed = self._failed_at is not None
+            since = self._failed_at if failed else self._last_check
         if since is None or now < since:
             return 0.0  # 首次检查或系统时钟回拨后重新查一次，不能无限等未来时间。
         wait = min(minutes, 10) if failed else minutes
@@ -410,19 +410,24 @@ class ManagedOfficial:
                 and manifest["source_date"] >= current["source_date"])
 
     def _activate(self) -> bool:
+        keep: str | None = None
         with self.activation_guard():
-            return self._activate_guarded()
+            changed, keep = self._activate_guarded()
+        if keep is not None:
+            self._prune_revisions(keep=keep)
+        return changed
 
-    def _activate_guarded(self) -> bool:
-        if self._pending is None or self.hold():
-            return False
-        folder, snapshot = self._pending
-        if not self._newer(snapshot.manifest):
+    def _activate_guarded(self) -> tuple[bool, str | None]:
+        with self._lock:
+            if self._pending is None or self.hold():
+                return False, None
+            folder, snapshot = self._pending
+            if not self._newer(snapshot.manifest):
+                self._pending = None
+                return False, None
+            _atomic_json(self.root / "active.json", {"folder": folder})
+            self.snapshot = snapshot
             self._pending = None
-            return False
-        _atomic_json(self.root / "active.json", {"folder": folder})
-        self.snapshot = snapshot
-        self._pending = None
         log.info("官方资料已切换：版本=%s 第%d版 来源=%s", snapshot.manifest["patch"],
                  snapshot.revision, snapshot.origin)
         pending = self.root / "pending.json"
@@ -431,8 +436,7 @@ class ManagedOfficial:
         except OSError:
             # active.json 已完成切换；清理失败不能让调用方错以为没有新快照。
             log.info("官方资料已启用，待更新指针暂未清理")
-        self._prune_revisions(keep=folder)
-        return True
+        return True, folder
 
     def _prune_revisions(self, keep: str) -> None:
         """换上新一版后删掉旧版本目录：每版整包约 0.5 MB，不删就每次更新都多留一份。"""
@@ -444,12 +448,12 @@ class ManagedOfficial:
             shutil.rmtree(d, ignore_errors=True)
 
     def activate_pending(self) -> bool:
-        with self._lock:
-            return self._activate()
+        return self._activate()
 
     def _record_check(self, checked_at: float, sources: tuple[str, ...]) -> None:
-        self._last_check, self._last_sources = checked_at, sources
-        self._failed_at = None
+        with self._lock:
+            self._last_check, self._last_sources = checked_at, sources
+            self._failed_at = None
         try:
             _atomic_json(self.root / "check-state.json", {"last_check": checked_at,
                                                           "sources": list(sources)})
@@ -457,13 +461,14 @@ class ManagedOfficial:
             log.info("官方资料检查时间暂未保存")
 
     def _record_failure(self, sources: tuple[str, ...] | None = None) -> None:
-        if sources is not None:
-            self._last_sources = sources
-        self._failed_at = self.clock()
+        with self._lock:
+            if sources is not None:
+                self._last_sources = sources
+            self._failed_at = self.clock()
 
     def sync(self, force: bool = False) -> bool:
-        """有新版才下载；返回 True 表示可安全切换的快照已激活。"""
-        if not self._lock.acquire(blocking=False):
+        """有新版才下载；返回 True 表示可安全切换的快照已激活。网络与校验在 _lock 之外执行。"""
+        if not self._sync_lock.acquire(blocking=False):
             return False
         changed = False
         try:
@@ -478,16 +483,21 @@ class ManagedOfficial:
             for base in sources:
                 try:
                     manifest = check_manifest(_json(self._get(base + "/latest.json", MAX_MANIFEST)), __version__)
-                    if not self._newer(manifest):
+                    with self._lock:
+                        is_newer = self._newer(manifest)
+                        same_pending = bool(self._pending and self._pending[1].manifest == manifest)
+                    if not is_newer:
                         self._record_check(checked_at, sources)
-                        self.last_error = None
+                        with self._lock:
+                            self.last_error = None
                         return changed
-                    if self._pending and self._pending[1].manifest == manifest:
+                    if same_pending:
                         self._record_check(checked_at, sources)
                         return changed or self._activate()
                     raw = self._get(base + "/" + manifest["package"]["path"], manifest["package"]["size"])
                     payload = _unpack(raw, manifest)
-                    self._check_hero_coverage(payload)
+                    with self._lock:
+                        self._check_hero_coverage(payload)
                     folder = f"{manifest['revision']}-{manifest['package']['sha256'][:12]}"
                     dest = self.root / "revisions" / folder
                     dest.mkdir(parents=True, exist_ok=True)
@@ -496,26 +506,31 @@ class ManagedOfficial:
                     temporary.replace(dest / "package.gz")
                     _atomic_json(dest / "manifest.json", manifest)
                     _atomic_json(self.root / "pending.json", {"folder": folder})
-                    self._pending = folder, self._snapshot(payload, manifest)
+                    snapshot = self._snapshot(payload, manifest)
+                    with self._lock:
+                        self._pending = folder, snapshot
+                        self.last_error = None
                     self._record_check(checked_at, sources)
-                    self.last_error = None
                     return self._activate() or changed
                 except (OSError, ValueError, TypeError, requests.RequestException) as e:
-                    self.last_error = str(e)
+                    with self._lock:
+                        self.last_error = str(e)
                     log.info("官方资料更新失败，继续使用本地资料：%s", e)
             # 网络或资料格式失败时不要把持久检查时间写成“成功”；但也不能每秒重试。
             self._record_failure(sources)
             return changed
         except (OSError, ValueError, TypeError) as e:
-            self.last_error = str(e)
+            with self._lock:
+                self.last_error = str(e)
             self._record_failure()
             return changed
         finally:
-            self._lock.release()
+            self._sync_lock.release()
 
     def status(self) -> dict:
-        snapshot, pending = self.snapshot, self._pending
+        with self._lock:
+            snapshot, pending, last_error = self.snapshot, self._pending, self.last_error
         return {"official_revision": snapshot.revision, "official_origin": snapshot.origin,
                 "official_date": snapshot.manifest["source_date"],
                 "official_pending": pending[1].revision if pending else None,
-                "official_error": self.last_error}
+                "official_error": last_error}

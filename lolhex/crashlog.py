@@ -10,17 +10,33 @@ from __future__ import annotations
 import faulthandler
 import logging
 import os
+import time
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 MAX_BYTES = 4000
 MAX_FILE_BYTES = 1024 * 1024
+CHECK_INTERVAL_S = 5.0
 _file = None  # 进程结束前一直开着：崩溃时 faulthandler 直接往这个句柄写
+_last_check = 0.0
+_last_size = 0
 
 
 def enable(home: Path) -> None:
-    global _file
+    global _file, _last_check, _last_size
     path = Path(home) / "crash.log"
+    if _file is not None:
+        try:
+            faulthandler.disable()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        try:
+            _file.close()
+        except OSError:
+            pass
+        _file = None
+    _last_check = 0.0
+    _last_size = 0
     try:
         if path.exists():
             with open(path, "rb") as f:
@@ -35,15 +51,28 @@ def enable(home: Path) -> None:
 
 
 def enforce_limit() -> None:
-    global _file
+    global _file, _last_check, _last_size
     if _file is None:
         return
+    now = time.monotonic()
+    if _last_size == 0 and _last_check > 0.0 and 0.0 <= now - _last_check < CHECK_INTERVAL_S:
+        try:
+            pos = _file.tell()
+        except (OSError, ValueError):
+            pos = -1
+        if pos == 0:
+            return
     try:
-        if os.fstat(_file.fileno()).st_size <= MAX_FILE_BYTES:
+        size = os.fstat(_file.fileno()).st_size
+        _last_check = now
+        _last_size = size
+        if size <= MAX_FILE_BYTES:
             return
         faulthandler.disable()
         _file.close()
     except (OSError, ValueError) as e:
         log.info("崩溃记录没有关掉：%s", e)
     _file = None
+    _last_check = 0.0
+    _last_size = 0
     log.warning("底层异常记录超过 %d 字节，这次运行不再记录", MAX_FILE_BYTES)

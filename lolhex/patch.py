@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -170,6 +171,21 @@ def plan(manifest: dict, root: Path) -> tuple[list[str], list[str]]:
     return changed, stale
 
 
+def _gunzip_limited(raw: bytes, max_size: int) -> bytes:
+    """流式解压 gzip 并限制输出大小，防止恶意压缩炸弹耗尽内存。"""
+    chunks, total = [], 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz_file:
+        while True:
+            chunk = gz_file.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_size:
+                raise ValueError("解压大小超出清单声明")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def download(manifest: dict, changed: list[str], root: Path, sources=SOURCES, progress=None,
              timeout: float = 30) -> Path:
     """下载变了的文件到 <root>/_update_new，逐个校验 SHA-256。返回暂存目录。"""
@@ -188,42 +204,60 @@ def download(manifest: dict, changed: list[str], root: Path, sources=SOURCES, pr
     share = {rel: (packed.get(rel) if gz and packed.get(rel) else manifest["files"][rel]["size"]) for rel in changed}
     total = sum(share.values())
     finished = 0  # 已经下完的文件的字节数
+    order = list(sources)
 
     def report(n_in_file):
         if progress:
             progress(min(finished + n_in_file, total), total)
     try:
-        for rel in changed:
-            want = manifest["files"][rel]
-            body, errors = None, []
-            # 优先下压缩版（.gz）：jsDelivr 不给下 .exe，压缩后也更小；没有压缩版的旧清单下原文件
-            suffixes = [".gz", ""] if gz else [""]
-            for base in sources:
-                for suffix in suffixes:
-                    got = [0]
+        with requests.Session() as sess:
+            for rel in changed:
+                want = manifest["files"][rel]
+                want_size = int(want["size"])
+                body, errors = None, []
+                # 优先下压缩版（.gz）：jsDelivr 不给下 .exe，压缩后也更小；没有压缩版的旧清单下原文件
+                suffixes = [".gz", ""] if gz else [""]
+                for base in list(order):
+                    for suffix in suffixes:
+                        got = [0]
 
-                    def on_bytes(n):
-                        got[0] += n
-                        report(got[0])
-                    try:
-                        raw = http.fetch(f"{base}/files/{rel}{suffix}", headers=cloud.headers(base + "/"), timeout=timeout,
-                                         on_bytes=on_bytes)
-                        data = gzip.decompress(raw) if suffix else raw
-                        if len(data) != want["size"] or hashlib.sha256(data).hexdigest() != want["sha256"]:
-                            raise ValueError("校验不对")
-                        body = data
-                        finished += share[rel]
+                        def on_bytes(n):
+                            got[0] += n
+                            report(got[0])
+                        max_dl = (max(want_size + 1024 * 1024, int(packed.get(rel) or 0) + 64 * 1024)
+                                  if suffix else want_size)
+                        try:
+                            raw = http.fetch(f"{base}/files/{rel}{suffix}", headers=cloud.headers(base + "/"),
+                                             timeout=timeout, on_bytes=on_bytes, session=sess, max_bytes=max_dl)
+                            data = _gunzip_limited(raw, want_size) if suffix else raw
+                            if len(data) != want_size or hashlib.sha256(data).hexdigest() != want["sha256"]:
+                                raise ValueError("校验不对")
+                            body = data
+                            finished += share[rel]
+                            break
+                        except requests.HTTPError as e:
+                            errors.append(f"{base.split('/')[2]}{suffix}：{e}")
+                            status = e.response.status_code if e.response is not None else None
+                            if suffix == ".gz" and status == 404:
+                                continue  # 仅 HTTP 404 同源回退非 .gz
+                            break
+                        except requests.RequestException as e:
+                            errors.append(f"{base.split('/')[2]}{suffix}：{e}")
+                            break  # 网络错误/超时直接切换下一源，避免在坏源重复超时
+                        except (ValueError, OSError, EOFError, http.FetchError) as e:
+                            errors.append(f"{base.split('/')[2]}{suffix}：{e}")
+                    if body is not None:
                         break
-                    except (requests.RequestException, ValueError, OSError, EOFError) as e:
-                        errors.append(f"{base.split('/')[2]}{suffix}：{e}")
-                if body is not None:
-                    break
-            if body is None:
-                raise NeedFullInstall(f"{rel} 下载失败：" + "；".join(errors))
-            out = _contained_path(staging, rel)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(body)
-            report(0)
+                    # 坏源降权移至队尾，后续文件优先走健康线路
+                    if base in order:
+                        order.remove(base)
+                        order.append(base)
+                if body is None:
+                    raise NeedFullInstall(f"{rel} 下载失败：" + "；".join(errors))
+                out = _contained_path(staging, rel)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(body)
+                report(0)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -467,7 +501,9 @@ def prepare(version: str, progress=None, root: Path | None = None, sources=None,
     size = sum(manifest["files"][r]["size"] for r in changed)
     if len(order) > 1 and changed and size >= RANK_MIN_BYTES:  # 小更新直接用拿到清单的线路，测速反而更慢
         say("挑选最快的下载线路…")
-        order = rank_by_speed(order, max(changed, key=lambda r: manifest["files"][r]["size"]))
+        biggest = max(changed, key=lambda r: manifest["files"][r]["size"])
+        probe_rel = biggest + ".gz" if manifest.get("encoding") == "gzip" else biggest
+        order = rank_by_speed(order, probe_rel)
     download(manifest, changed, root, order, progress)
     return changed, stale
 

@@ -9,7 +9,9 @@
     event       当前活动 {mode, label, start, end}：例如 first-prismatic「首次必棱彩」，活动期间改用这个规则的统计数据
     mirrors     额外线路 {update: [".../{version}"], data: [...]}：换服务器、加线路不用发版，排在内置线路前面
     features    功能开关 {名字: true/false}（1.1.2）：新做法出问题时云控关掉、退回 1.1.1 的老做法，不用发版。
-                没写 / 连不上 = 开。title_priority 整块扫描先读标题；same_name_once 同一行同名海克斯只算一张；
+                没写 / 连不上 = 开。title_priority 整块扫描先读标题；full_row_filter 整块扫描跳过几何上不可能参与
+                同行多列的孤立文本框认字；narrow_det_guard 防止细长小图在 det_limit=min/736 下被放大十几倍；
+                same_name_once 同一行同名海克斯只算一张；
                 overlay_fit 分数缩放时浮层收回多出的 1 像素、不反复重摆；cards_drop_early 选完英雄卡马上撤卡下胜率；
                 companion_last_fg 客户端被别的程序盖着时点浮窗，不再把标注画到那个程序上
                 four_choice（1.1.8）认四选一、第一次认出没认全时整块核对布局；关掉按三选一认（1.1.5 的认法）
@@ -45,14 +47,13 @@ import json
 import logging
 import math
 import re
-import re
 import threading
 import unicodedata
 
 import requests
 
 from . import BACKUP_SITES, WEBSITE, __version__
-from .config import app_home
+from .config import app_home, atomic_write_text
 
 log = logging.getLogger(__name__)
 URL = f"{WEBSITE}/config.json"
@@ -235,6 +236,10 @@ def _merge(raw: dict) -> dict:
             for kk, vv in v.items():
                 if not isinstance(vv, (str, bool, int, float)):
                     continue
+                if k == "rank" and kk == "api":
+                    if isinstance(vv, str) and vv.startswith("https://"):
+                        out[k][kk] = vv
+                    continue
                 if kk in out[k]:
                     out[k][kk] = _coerce(out[k][kk], vv)
                 elif k in _STR_DICTS:
@@ -298,12 +303,24 @@ def event() -> dict | None:
     if not mode or mode == "normal":
         return None
     now = datetime.now(timezone.utc)
+
+    def _parse(val) -> datetime:
+        if not isinstance(val, str):
+            raise TypeError("活动时间必须是字符串")
+        s = val.strip()
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            raise ValueError("活动时间缺少时区")
+        return dt
+
     try:
-        if ev.get("start") and now < datetime.fromisoformat(ev["start"]):
+        if ev.get("start") and now < _parse(ev["start"]):
             return None
-        if ev.get("end") and now >= datetime.fromisoformat(ev["end"]):
+        if ev.get("end") and now >= _parse(ev["end"]):
             return None
-    except ValueError:
+    except (ValueError, TypeError):
         return None
     return {"mode": mode, "label": str(ev.get("label") or mode)}
 
@@ -373,8 +390,8 @@ def refresh(timeout: float = 6, url: str | None = None) -> dict:
     cfg = _merge(raw)
     with _lock:
         _cache = cfg
-    try:
-        _path().write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+        try:
+            atomic_write_text(_path(), json.dumps(raw, ensure_ascii=False))
+        except OSError:
+            pass
     return cfg

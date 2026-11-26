@@ -150,16 +150,7 @@ def _validate_stats(name: str, stats: dict, *, require_win_rate: bool = True) ->
         raise DatasetError(f"{name} 胜率字段无效")
 
 
-def _validate_dataset_shape(folder: Path, manifest: dict) -> None:
-    """校验下载资料的实际消费形状，避免正确 SHA 的坏 JSON 被激活。"""
-    meta = _read(folder / "meta.json")
-    if not isinstance(meta, dict):
-        raise DatasetError("meta.json 顶层必须是对象")
-    for key in ("provisional_augments", "removed_augments", "excluded_augments"):
-        if key in meta and not isinstance(meta[key], dict):
-            raise DatasetError(f"meta.json 的 {key} 必须是对象")
-    _validate_table_shape("heroes.json", _read(folder / "heroes.json"))
-    _validate_table_shape("hero_augments.json", _read(folder / "hero_augments.json"), augment=True)
+def _check_bands_manifest(manifest: dict) -> None:
     band_files = {name for name in manifest["files"] if name.startswith("bands/")}
     expected_bands = {f"bands/{band}/{kind}.json" for band in (*BANDS, "top")
                       for kind in ("heroes", "hero_augments")}
@@ -167,23 +158,44 @@ def _validate_dataset_shape(folder: Path, manifest: dict) -> None:
         raise DatasetError("分段数据缺少完整表")
     if manifest.get("bands") is not True and band_files:
         raise DatasetError("清单声明无分段但包含分段数据")
+
+
+def _validate_file_shape(name: str, value) -> None:
+    if name == "meta.json":
+        if not isinstance(value, dict):
+            raise DatasetError("meta.json 顶层必须是对象")
+        for key in ("provisional_augments", "removed_augments", "excluded_augments"):
+            if key in value and not isinstance(value[key], dict):
+                raise DatasetError(f"meta.json 的 {key} 必须是对象")
+    elif name == "heroes.json" or (name.startswith("bands/") and name.endswith("/heroes.json")):
+        _validate_table_shape(name, value)
+    elif name == "hero_augments.json" or (name.startswith("bands/") and name.endswith("/hero_augments.json")):
+        _validate_table_shape(name, value, augment=True)
+    elif name.rsplit("/", 1)[-1] in ("hero_spells.json", "hero_items.json"):
+        # 可选表（含分段里的）只校验到「英雄 → 对象」这一层；每行坏数据由面板过滤，保留能用的行
+        if not isinstance(value, dict):
+            raise DatasetError(f"{name} 顶层必须是对象")
+        for hid, rows in value.items():
+            if not isinstance(hid, str) or not hid.isdigit() or not isinstance(rows, dict):
+                raise DatasetError(f"{name} 有无效英雄记录")
+
+
+def _needs_shape_check(name: str) -> bool:
+    return (name in ("meta.json", "heroes.json", "hero_augments.json")
+            or (name.startswith("bands/") and (name.endswith("/heroes.json") or name.endswith("/hero_augments.json")))
+            or name.rsplit("/", 1)[-1] in ("hero_spells.json", "hero_items.json"))
+
+
+def _validate_dataset_shape(folder: Path, manifest: dict) -> None:
+    """校验下载资料的实际消费形状，避免正确 SHA 的坏 JSON 被激活。"""
+    _check_bands_manifest(manifest)
     for name in manifest["files"]:
-        if name.startswith("bands/") and name.endswith("/heroes.json"):
-            _validate_table_shape(name, _read(folder / name))
-        elif name.startswith("bands/") and name.endswith("/hero_augments.json"):
-            _validate_table_shape(name, _read(folder / name), augment=True)
-        elif name.rsplit("/", 1)[-1] in ("hero_spells.json", "hero_items.json"):
-            # 可选表（含分段里的）只校验到「英雄 → 对象」这一层；每行坏数据由面板过滤，保留能用的行
-            value = _read(folder / name)
-            if not isinstance(value, dict):
-                raise DatasetError(f"{name} 顶层必须是对象")
-            for hid, rows in value.items():
-                if not isinstance(hid, str) or not hid.isdigit() or not isinstance(rows, dict):
-                    raise DatasetError(f"{name} 有无效英雄记录")
+        if _needs_shape_check(name):
+            _validate_file_shape(name, _read(folder / name))
 
 
 class Dataset:
-    """读进内存的一份数据。构造时逐个文件核对 SHA-256，不对就整份不用。"""
+    """读进内存的一份数据。构造时单次读盘逐个文件核对 SHA-256 并校验核心结构，不对就整份不用。"""
 
     def __init__(self, folder: Path, origin: str):
         self.folder, self.origin = Path(folder), origin
@@ -191,12 +203,30 @@ class Dataset:
         if manifest is None:
             raise DatasetError(f"{folder} 没有 latest.json")
         self.manifest = check_manifest(manifest)
+        _check_bands_manifest(self.manifest)
+        meta: dict | None = None
+        heroes_all: dict | None = None
+        augs_all: dict | None = None
         for name, f in self.manifest["files"].items():
             p = _dataset_file(self.folder, name)
-            if not p.is_file() or _sha256(p) != f["sha256"]:
+            if not p.is_file():
                 raise DatasetError(f"{name} 缺失或校验不对")
-        _validate_dataset_shape(self.folder, self.manifest)
-        self.meta = _read(self.folder / "meta.json") or {}
+            raw = p.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != f["sha256"]:
+                raise DatasetError(f"{name} 缺失或校验不对")
+            if _needs_shape_check(name):
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeError):
+                    parsed = None
+                _validate_file_shape(name, parsed)
+                if name == "meta.json":
+                    meta = parsed
+                elif name == "heroes.json":
+                    heroes_all = parsed
+                elif name == "hero_augments.json":
+                    augs_all = parsed
+        self.meta = meta or {}
         self.patch = str(self.manifest.get("patch") or self.meta.get("patch") or "")
         self.snapshot_at = str(self.manifest.get("snapshot_at") or "")
         self.seq = int(self.manifest.get("seq") or 0)  # 数据更新序号，对应 tag data-v<seq>
@@ -206,6 +236,8 @@ class Dataset:
         ident = json.dumps([self.patch, self.snapshot_at, self.manifest["files"]], sort_keys=True)
         self.revision = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
         self._tables: dict[str, tuple[dict, dict]] = {}
+        if heroes_all is not None and augs_all is not None:
+            self._tables[""] = (heroes_all, augs_all)
         self._shrink: dict[str, int] = {}
 
     def bands_available(self) -> bool:
@@ -307,6 +339,8 @@ def newer_manifest(remote: dict, current: Dataset | None) -> bool:
 
 
 PACK_FORMAT = "aramhex-pack-1"
+PACK_MAX_UNPACKED = 128 * 1024 * 1024
+_UNSET = object()
 
 
 def _dump_json(obj) -> bytes:
@@ -330,10 +364,15 @@ def make_pack(folder: Path, manifest: dict) -> bytes:
 
 def unpack(blob: bytes) -> dict[str, bytes]:
     """官网镜像上的压缩包（xz）→ {文件名: 原文件字节}。hero_augments 在包里是 [海克斯ID, 局数, 胜场, 样本少]，
-    胜率按导出时的算法 round(胜场/局数, 6) 还原。"""
+    胜率按导出时的算法 round(胜场/局数, 6) 还原。限制解压上限 128 MB，防压缩炸弹。"""
     import lzma
-    pack = json.loads(lzma.decompress(blob))
-    if pack.get("format") != PACK_FORMAT:
+    decomp = lzma.LZMADecompressor()
+    raw = decomp.decompress(blob, max_length=PACK_MAX_UNPACKED)
+    if not decomp.eof:
+        if decomp.decompress(b"", max_length=1) or not decomp.eof:
+            raise DatasetError("压缩包解压超过大小上限" if not decomp.needs_input else "压缩包不完整")
+    pack = json.loads(raw)
+    if not isinstance(pack, dict) or pack.get("format") != PACK_FORMAT or not isinstance(pack.get("files"), dict):
         raise DatasetError("压缩包格式不支持")
     out = {}
     for name, obj in pack["files"].items():
@@ -363,25 +402,31 @@ def download(base_url: str, manifest: dict, dest: Path, timeout: float = 30, pro
             progress(done[0], total)
     files = None
     try:
-        files = unpack(http.fetch(f"{base_url}/{path}.pack.xz", timeout=timeout, headers=cloud.headers(base_url + "/"),
-                                  on_bytes=lambda n: progress and progress(0, 0)))
-        log.info("统计数据用压缩包下载：%s", base_url)
-    except Exception as e:
-        log.debug("没有可用的压缩包（%s），逐个文件下载", e)
-    try:
-        for name, f in manifest["files"].items():
-            body = files.get(name) if files else None
-            if body is None or hashlib.sha256(body).hexdigest() != f["sha256"]:
-                if files:
-                    log.info("压缩包里的 %s 对不上，改为逐个文件下载", name)
-                    files = None
-                body = http.fetch(f"{base_url}/{path}/{name}", timeout=timeout, headers=cloud.headers(base_url + "/"),
-                                  on_bytes=on_bytes)
-            if hashlib.sha256(body).hexdigest() != f["sha256"] or ("size" in f and len(body) != f["size"]):
-                raise DatasetError(f"{name} 校验不对（下载不完整或文件被改过）")
-            out = _dataset_file(tmp, name)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(body)
+        with requests.Session() as sess:
+            try:
+                files = unpack(http.fetch(f"{base_url}/{path}.pack.xz", timeout=timeout,
+                                          headers=cloud.headers(base_url + "/"),
+                                          on_bytes=lambda n: progress and progress(0, 0),
+                                          session=sess, max_bytes=PACK_MAX_UNPACKED))
+                log.info("统计数据用压缩包下载：%s", base_url)
+            except Exception as e:
+                log.debug("没有可用的压缩包（%s），逐个文件下载", e)
+            for name, f in manifest["files"].items():
+                body = files.get(name) if files else None
+                if body is None or hashlib.sha256(body).hexdigest() != f["sha256"]:
+                    if files:
+                        log.info("压缩包里的 %s 对不上，改为逐个文件下载", name)
+                        files = None
+                    file_size = f.get("size")
+                    max_dl = file_size if isinstance(file_size, int) and file_size > 0 else PACK_MAX_UNPACKED
+                    body = http.fetch(f"{base_url}/{path}/{name}", timeout=timeout,
+                                      headers=cloud.headers(base_url + "/"),
+                                      on_bytes=on_bytes, session=sess, max_bytes=max_dl)
+                if hashlib.sha256(body).hexdigest() != f["sha256"] or ("size" in f and len(body) != f["size"]):
+                    raise DatasetError(f"{name} 校验不对（下载不完整或文件被改过）")
+                out = _dataset_file(tmp, name)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(body)
         (tmp / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         Dataset(tmp, "downloaded")  # 整份再核一遍（含可消费结构）
         old = dest.with_name(dest.name + ".old")
@@ -411,12 +456,14 @@ class PublicStore(DataStore):
         self._event_source = event_source
         self.check_updates = check_updates
         if base_url is None:
-            from .. import cloud
-            site = [f"{s}/u/data" for s in cloud.sites()]  # 云控换了官网地址时新的在前，内置在后
-            urls = list(dict.fromkeys([u.rstrip("/") for u in cloud.mirrors("data")] + site + DATA_SOURCES))
+            self._dynamic_urls = True
+            self._init_base_urls = self._default_base_urls()
+            self.base_urls = list(self._init_base_urls)
         else:
+            self._dynamic_urls = False
             urls = [base_url] if isinstance(base_url, str) else base_url
-        self.base_urls = [u.rstrip("/") for u in urls]
+            self.base_urls = [u.rstrip("/") for u in urls]
+            self._init_base_urls = list(self.base_urls)
         # 默认地址时才按 tag 试探（测试里给了地址就不去连真的 jsDelivr）
         self.tag_hosts = tuple(DATA_TAG_HOSTS if tag_hosts is None and base_url is None else (tag_hosts or ()))
         self.tag_fmt = tag_fmt
@@ -432,78 +479,140 @@ class PublicStore(DataStore):
         self.data_note: dict | None = None   # 后台换了新数据：{id, text}，界面在游戏外提示一次
         self.data_offer: dict | None = None  # 关了自动更新、发现有新数据：{id, text}，界面在游戏外问一次
         self._last_sync = 0.0
+        self._failed_at = 0.0
         self._sync_lock = threading.Lock()
-        self._views: dict = {}
         self.reload_dataset()
+
+    @staticmethod
+    def _default_base_urls() -> list[str]:
+        site = [f"{s}/u/data" for s in cloud.sites()]  # 云控换了官网地址时新的在前，内置在后
+        urls = list(dict.fromkeys([u.rstrip("/") for u in cloud.mirrors("data")] + site + DATA_SOURCES))
+        return [u.rstrip("/") for u in urls]
+
+    def _active_base_urls(self) -> list[str]:
+        """未显式指定 base_url 且外部未改写 self.base_urls 时，动态读取最新云控镜像与官网地址。"""
+        if self._dynamic_urls and self.base_urls == self._init_base_urls:
+            urls = self._default_base_urls()
+            self._init_base_urls = list(urls)
+            self.base_urls = list(urls)
+            return urls
+        return list(self.base_urls)
 
     # ---------- 数据集 ----------
 
-    def reload_dataset(self) -> bool:
+    def reload_dataset(self, event=_UNSET) -> bool:
         """重新挑选数据；换了一份返回 True。有活动且有活动数据时用活动的，否则用常规的。"""
         if self.hold():
             return False
+        target_event = self.event if event is _UNSET else event
         ds = load_best([(self.downloaded, "downloaded"), (self.bundled, "bundled")])
-        self.event_fallback = False
-        if self.event:
+        event_fallback = False
+        if target_event:
             ev = load_best([(self.event_dir, "downloaded")])
-            if ev is not None and ev.mode == self.event["mode"]:
+            if ev is not None and ev.mode == target_event["mode"]:
                 ds = ev
             else:
-                self.event_fallback = True
+                event_fallback = True
+        if ds is not None and self.band and ds.bands_available():
+            ds.table(self.band)  # 锁外预热当前分段表，缩短持双锁时间
         with self.activation_guard():
             if self.hold():
                 return False
+            if event is not _UNSET:
+                self.event = target_event
+            self.event_fallback = event_fallback
             changed = ds is not None and (self.dataset is None or ds.revision != self.dataset.revision)
             # 内容不变但 seq 增加时，也更新已知序号，避免每次检查都重复下载。
             self.dataset = ds
-            if changed or ds is None:
-                self._views.clear()
             self._apply_ranks()
         return changed
 
     def _activate_pending_data(self) -> bool:
-        """下载目录不覆盖当前资料；安全时才换目录并刷新内存。"""
-        with self.activation_guard():
-            if self.hold():
-                return False
-            promoted = False
-            for dest in (self.downloaded, self.event_dir):
-                pending = dest.with_name(dest.name + "-pending")
-                if not (pending / "latest.json").is_file():
-                    continue
-                try:
-                    candidate = Dataset(pending, "downloaded")  # 不完整的暂存目录不能进入使用状态。
-                except (OSError, ValueError, KeyError, TypeError) as e:
-                    # 坏的暂存目录删掉，下次重新下载；留着的话每次都卡在这里，再也换不了数据
-                    log.warning("下载的统计数据不完整，删掉重下：%s", e)
-                    shutil.rmtree(pending, ignore_errors=True)
-                    continue
-                folders = [(dest, "downloaded")]
-                if dest == self.downloaded:
-                    folders.append((self.bundled, "bundled"))
-                current = load_best(folders)
-                if current is not None and candidate.mode == current.mode and not newer_manifest(candidate.manifest, current):
-                    shutil.rmtree(pending, ignore_errors=True)
-                    continue
-                backup = dest.with_name(dest.name + f".previous-{time.time_ns()}") if dest.exists() else None
-                if backup is not None:
-                    dest.rename(backup)
-                try:
-                    pending.rename(dest)
-                except OSError:
+        """下载目录不覆盖当前资料；锁外预校验，持双锁仅复检 hold()+rename+指针挂载，锁外删旧备份。"""
+        if self.hold():
+            return False
+        ready: list[tuple[Path, Path, Dataset]] = []
+        for dest in (self.downloaded, self.event_dir):
+            pending = dest.with_name(dest.name + "-pending")
+            if not (pending / "latest.json").is_file():
+                continue
+            try:
+                candidate = Dataset(pending, "downloaded")  # 锁外预校验，不完整暂存不能激活
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                # 坏的暂存目录删掉，下次重新下载；留着的话每次都卡在这里，再也换不了数据
+                log.warning("下载的统计数据不完整，删掉重下：%s", e)
+                shutil.rmtree(pending, ignore_errors=True)
+                continue
+            folders = [(dest, "downloaded")]
+            if dest == self.downloaded:
+                folders.append((self.bundled, "bundled"))
+            current = load_best(folders)
+            if current is not None and candidate.mode == current.mode and not newer_manifest(candidate.manifest, current):
+                shutil.rmtree(pending, ignore_errors=True)
+                continue
+            if self.band and candidate.bands_available():
+                candidate.table(self.band)
+            ready.append((dest, pending, candidate))
+        if not ready:
+            return False
+
+        existing_event: Dataset | None = None
+        if self.event and not any(dest == self.event_dir for dest, _, _ in ready):
+            existing_event = load_best([(self.event_dir, "downloaded")])
+            if existing_event is not None and self.band and existing_event.bands_available():
+                existing_event.table(self.band)
+        existing_normal: Dataset | None = None
+        if not any(dest == self.downloaded for dest, _, _ in ready):
+            existing_normal = load_best([(self.downloaded, "downloaded"), (self.bundled, "bundled")])
+            if existing_normal is not None and self.band and existing_normal.bands_available():
+                existing_normal.table(self.band)
+
+        backups: list[Path] = []
+        changed = False
+        try:
+            with self.activation_guard():
+                if self.hold():
+                    return False
+                promoted_map: dict[Path, Dataset] = {}
+                for dest, pending, candidate in ready:
+                    if not (pending / "latest.json").is_file():
+                        continue
+                    backup = dest.with_name(dest.name + f".previous-{time.time_ns()}") if dest.exists() else None
                     if backup is not None:
-                        backup.rename(dest)
-                    raise
-                if backup is not None:
-                    shutil.rmtree(backup, ignore_errors=True)  # 换成功了，旧的一份不用留（每次更新约 3 MB）
-                promoted = True
-            if not promoted or not self.reload_dataset():
-                return False
-            self.data_updated_at = time.time()
-            self.data_offer = None
-            self.data_note = {"id": self.dataset.revision,
-                              "text": "数据已更新：" + self._describe(self.dataset.manifest)}
-            return True
+                        dest.rename(backup)
+                    try:
+                        pending.rename(dest)
+                    except OSError:
+                        if backup is not None:
+                            backup.rename(dest)
+                        raise
+                    if backup is not None:
+                        backups.append(backup)
+                    candidate.folder = dest
+                    promoted_map[dest] = candidate
+                if not promoted_map:
+                    return False
+                ds = promoted_map.get(self.downloaded, existing_normal)
+                event_fallback = False
+                if self.event:
+                    ev = promoted_map.get(self.event_dir, existing_event)
+                    if ev is not None and ev.mode == self.event["mode"]:
+                        ds = ev
+                    else:
+                        event_fallback = True
+                changed = ds is not None and (self.dataset is None or ds.revision != self.dataset.revision)
+                self.event_fallback = event_fallback
+                self.dataset = ds
+                self._apply_ranks()
+                if changed:
+                    self.data_updated_at = time.time()
+                    self.data_offer = None
+                    self.data_note = {"id": self.dataset.revision,
+                                      "text": "数据已更新：" + self._describe(self.dataset.manifest)}
+        finally:
+            for backup in backups:
+                shutil.rmtree(backup, ignore_errors=True)  # 换成功了，锁外删掉旧的一份（每次更新约 3 MB）
+        return changed
 
     def sync_data(self, force: bool = False, manual: bool = False) -> bool:
         """查数据仓库有没有更新的统计数据，有就下载并换上。下载了新数据返回 True。
@@ -516,25 +625,34 @@ class PublicStore(DataStore):
             return False
         try:
             changed_pending = self._activate_pending_data()
-            if not force and time.time() - self._last_sync < self.sync_every_s:
-                return changed_pending
-            self._last_sync = time.time()
+            now = time.time()
+            if not force:
+                if self._last_sync and 0 <= now - self._last_sync < self.sync_every_s:
+                    return changed_pending
+                if self._failed_at and 0 <= now - self._failed_at < min(self.sync_every_s, 600):
+                    return changed_pending
             if not self.check_updates and not manual:
-                self._look_for_offer()
+                if self._look_for_offer():
+                    self._last_sync = time.time()
+                    self._failed_at = 0.0
+                else:
+                    self._failed_at = time.time()
                 return changed_pending
             event = self._event_source()
             if event != self.event:
-                self.event = event
-                self.reload_dataset()
+                self.reload_dataset(event=event)
+            urls = self._active_base_urls()
             errors, tried_tags = [], False
-            for base in self.base_urls:  # 一个地址连不上、或下载的文件校验不过，就换下一个
-                if not tried_tags and self.tag_hosts and base != self.base_urls[0]:
+            for base in urls:  # 一个地址连不上、或下载的文件校验不过，就换下一个
+                if not tried_tags and self.tag_hosts and base != urls[0]:
                     tried_tags = True  # GitHub 连不上了：先按 tag 试探 jsDelivr 上更新的数据
                     tag_base = self._probe_tag()
                     if tag_base:
                         try:
                             changed = self._sync_from(tag_base)
                             self.data_source, self.sync_error = tag_base, None
+                            self._last_sync = time.time()
+                            self._failed_at = 0.0
                             return changed or changed_pending
                         except Exception as e:
                             errors.append(f"{tag_base.split('/')[2]}（tag）：{e}")
@@ -545,6 +663,8 @@ class PublicStore(DataStore):
                     log.info("从 %s 检查统计数据更新失败：%s", base, e)
                     continue
                 self.data_source, self.sync_error = base, None
+                self._last_sync = time.time()
+                self._failed_at = 0.0
                 if self.event:
                     try:
                         changed = self._sync_event(base) or changed
@@ -552,7 +672,8 @@ class PublicStore(DataStore):
                         log.info("活动数据下载失败：%s", e)
                 # 开头已经换上了暂存的新数据、远端又没有更新的：也算换了（手动检查不能说「已是最新」）
                 return changed or changed_pending
-            # 都连不上很常见：用手头的数据，不打扰用户
+            # 都连不上很常见：用手头的数据，按退避间隔重试，不锁死 6 小时
+            self._failed_at = time.time()
             self.sync_error = "；".join(errors)[:300]
             return changed_pending
         finally:
@@ -600,9 +721,9 @@ class PublicStore(DataStore):
             parts.append(f"{m / 1e4:.0f} 万局" if m >= 1e4 else f"{m} 局")
         return "，".join(parts)
 
-    def _look_for_offer(self) -> None:
-        """关了自动更新时：只读清单，看看有没有更新的数据（不下载）。连不上就算了，下次再看。"""
-        for base in self.base_urls:
+    def _look_for_offer(self) -> bool:
+        """关了自动更新时：只读清单，看看有没有更新的数据（不下载）。至少成功检查一个源返回 True。"""
+        for base in self._active_base_urls():
             try:
                 r = requests.get(f"{base}/latest.json", headers=cloud.headers(base + "/"), timeout=15)
                 r.raise_for_status()
@@ -615,7 +736,8 @@ class PublicStore(DataStore):
                 revision = hashlib.sha256(json.dumps(remote, sort_keys=True).encode("utf-8")).hexdigest()[:12]
                 self.data_offer = {"id": revision,
                                    "text": self._describe(remote)}
-            return
+            return True
+        return False
 
     def _sync_from(self, base: str) -> bool:
         r = requests.get(f"{base}/latest.json", headers=cloud.headers(base + "/"), timeout=15)

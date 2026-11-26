@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import html
+import math
 import re
 
 import requests
@@ -53,16 +55,40 @@ def top_pct(x: float) -> str:
     return f"{v:.2f}%" if v < 1 else f"{v:.1f}%" if v < 10 else f"{v:.0f}%"
 
 
+def _finite_number(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if math.isfinite(v) else None
+
+
 def describe(res: dict) -> str:
     """一句话：前 3.1%（高分）· 艾欧尼亚 · 近 30 天 120 局 · 数据截至 10-16"""
-    if not res or not res.get("results"):
+    if not isinstance(res, dict):
         return ""
-    r = res["results"][0]
-    s = f"前 {top_pct(r['top'])}（{r['band_name']}）· {r['region_name']} · 近 30 天 {r['games']} 局"
-    if res.get("as_of"):
-        s += f" · 数据截至 {res['as_of'][5:10]}"
-    if r.get("solo_top"):
-        s += f"<br>单排对局水平：相当于区内前 {top_pct(r['solo_top'])}（近 30 天单排 {r.get('solo_games') or 0} 局）"
-    if len(res["results"]) > 1:
-        s += "<br>另有：" + "、".join(f"{x['region_name']} {x['band_name']}" for x in res["results"][1:3])
+    results = res.get("results")
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        return ""
+    r = results[0]
+    top = _finite_number(r.get("top"))
+    games = _finite_number(r.get("games"))
+    band_name = r.get("band_name")
+    region_name = r.get("region_name")
+    if (top is None or games is None
+            or not isinstance(band_name, str) or not isinstance(region_name, str)):
+        return ""
+    s = (f"前 {top_pct(top)}（{html.escape(band_name)}）· {html.escape(region_name)}"
+         f" · 近 30 天 {int(games)} 局")
+    as_of = res.get("as_of")
+    if isinstance(as_of, str) and as_of[5:10]:
+        s += f" · 数据截至 {html.escape(as_of[5:10])}"
+    solo_top = _finite_number(r.get("solo_top"))
+    if solo_top:
+        solo_games = _finite_number(r.get("solo_games"))
+        s += f"<br>单排对局水平：相当于区内前 {top_pct(solo_top)}（近 30 天单排 {int(solo_games) if solo_games is not None else 0} 局）"
+    extras = []
+    for x in results[1:3]:
+        if isinstance(x, dict) and isinstance(x.get("region_name"), str) and isinstance(x.get("band_name"), str):
+            extras.append(f"{html.escape(x['region_name'])} {html.escape(x['band_name'])}")
+    if extras:
+        s += "<br>另有：" + "、".join(extras)
     return s
