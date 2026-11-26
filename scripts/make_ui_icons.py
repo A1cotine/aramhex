@@ -14,9 +14,9 @@ from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPolygonF  # noqa: E402
 
 OUT = Path(__file__).resolve().parent.parent / "lolhex" / "ui"
-ICONS = {  # 名字: (边长, 线宽, 颜色, 折线)
-    "check": (16, 2.0, "#ffffff", ((3.6, 8.4), (6.8, 11.4), (12.4, 5.0))),
-    "chevron": (12, 1.6, "#667085", ((2.6, 4.4), (6.0, 7.8), (9.4, 4.4))),
+ICONS = {  # 名字: (边长, 线宽, 颜色, 折线) —— 适配海克斯暗金深色主题
+    "check": (16, 2.1, "#0a0f18", ((3.6, 8.4), (6.8, 11.4), (12.4, 5.0))),
+    "chevron": (12, 1.7, "#c8aa6e", ((2.6, 4.4), (6.0, 7.8), (9.4, 4.4))),
 }
 
 

@@ -28,4 +28,5 @@ def hero_completer(store, parent=None) -> tuple[QCompleter, dict[str, str]]:
     comp.setCompletionRole(Qt.UserRole)
     comp.setCaseSensitivity(Qt.CaseInsensitive)
     comp.setFilterMode(Qt.MatchContains)
+    comp.popup().setObjectName("heroPopup")
     return comp, names

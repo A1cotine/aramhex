@@ -19,8 +19,8 @@ def data_status_html(d):
     else:
         parts = ([d["dataset_mode_label"]] if d.get("dataset_mode_label") else []) + [f"{d.get('dataset_patch')} 版本"]
         matches = d.get("dataset_matches")
-        if isinstance(matches, int):
-            parts.append(f"{matches / 10000:.0f} 万局")
+        if isinstance(matches, int) and not isinstance(matches, bool) and matches > 0:
+            parts.append(f"{matches:,} 局" if matches < 10000 else f"{matches / 10000:.0f} 万局")
         day = _bjt(d.get("dataset_snapshot"))
         if day:
             parts.append(f"截至 {day}")

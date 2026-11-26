@@ -14,19 +14,21 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from collections import OrderedDict
 from html import escape
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen, QPixmap, QRegion
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtCore import QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QLinearGradient,
+                           QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QScrollArea, QSizePolicy, QToolTip, QVBoxLayout, QWidget)
 
 from .. import cloud, crashlog, recommend
 from ..config import OVERLAY_BGS
 from ..recommend import NODATA_NOTE
 from ..vision import window as win
 from .. import patch
-from . import buildview, single_instance
+from . import buildview, single_instance, theme
 from .autoshot import AutoShot
 
 from .data_status import data_status_html
@@ -98,6 +100,27 @@ def _unit(height: int) -> float:
 
 def _rect_text(r) -> str:
     return f"{r.left},{r.top} {r.width}x{r.height}" if r else "无"
+
+
+def _overlay_palette() -> QPalette:
+    """浮窗独立暗金调色板：与全局应用 palette / 系统浅深色模式解耦，避免主窗口主题切换影响浮窗像素。"""
+    p = QPalette()
+    for role, color in (
+        (QPalette.Window, "#0d131d"),
+        (QPalette.WindowText, "#eef2f8"),
+        (QPalette.Base, "#090e17"),
+        (QPalette.AlternateBase, "#121a26"),
+        (QPalette.Text, "#eef2f8"),
+        (QPalette.Button, "#162032"),
+        (QPalette.ButtonText, "#e6ebf4"),
+        (QPalette.Highlight, "#36507a"),
+        (QPalette.HighlightedText, "#ffffff"),
+        (QPalette.Link, "#72b8ff"),
+        (QPalette.LinkVisited, "#c8aa6e"),
+        (QPalette.PlaceholderText, "#78879e"),
+    ):
+        p.setColor(role, QColor(color))
+    return p
 
 
 # 标签放在卡片下方时，标签底边在标题中心往下多少（1080P 像素）：卡片内框底边约在 248
@@ -204,15 +227,48 @@ class BadgeLayer(_Layer):
     # 上方留够标签（可能两行），下方到卡片底边 BOTTOM_EDGE；装备提示都在卡片说明那块
     BAND_SIDE, BAND_ABOVE, BAND_BELOW = 200, 300, BOTTOM_EDGE + 40
     EDGE = 4  # 离游戏画面边缘至少留几个物理像素
+    PIXMAP_CACHE_LIMIT = 64
 
     def __init__(self):
         super().__init__()
         self.snapshot: dict = {}
         self.icons = None
         self._painted = None
+        self._f_big = QFont("Microsoft YaHei UI", 12, QFont.Bold)
+        self._f_small = QFont("Microsoft YaHei UI", 9)
+        self._f_small_bold = QFont("Microsoft YaHei UI", 9, QFont.DemiBold)
+        self._f_hint_title = QFont("Microsoft YaHei UI", 9, QFont.Bold)
+        self._fm_cache: tuple[float, QFontMetrics, QFontMetrics] | None = None
+        self._layout_cache = None
+        self._fast_key = None
+        self._pixmap_cache: OrderedDict[tuple[str, int | None], QPixmap] = OrderedDict()
+
+    def _font_metrics(self) -> tuple[QFontMetrics, QFontMetrics]:
+        key = round(self._scale(), 3)
+        if self._fm_cache is None or self._fm_cache[0] != key:
+            self._fm_cache = (key, QFontMetrics(self._f_big, self), QFontMetrics(self._f_small, self))
+        return self._fm_cache[1], self._fm_cache[2]
+
+    def _cached_pixmap(self, path: str | None) -> QPixmap:
+        if not path:
+            return QPixmap()
+        ver = getattr(self.icons, "version", None) if self.icons is not None else None
+        key = (path, ver)
+        pm = self._pixmap_cache.get(key)
+        if pm is not None:
+            self._pixmap_cache.move_to_end(key)
+            return pm
+        pm = QPixmap(path)
+        if not pm.isNull():
+            self._pixmap_cache[key] = pm
+            while len(self._pixmap_cache) > self.PIXMAP_CACHE_LIMIT:
+                self._pixmap_cache.popitem(last=False)
+        return pm
 
     def hideEvent(self, e):
         self._painted = None
+        self._layout_cache = None
+        self._fast_key = None
         super().hideEvent(e)
 
     def band(self, rect, boxes) -> "win.Rect":
@@ -240,34 +296,78 @@ class BadgeLayer(_Layer):
         self.snapshot = snap
         ev, offer = snap.get("evaluation"), snap.get("offer")
         if not ev or not offer or rect is None:
+            self._layout_cache = None
+            self._fast_key = None
             self.hide()
             return
         self._place(self.band(rect, offer.get("boxes")), hwnd, target_h=rect.height)
         # 内容不变时不重画；单列刷新只更新显示变化的标签，避免另外两张一起闪。
+        scale_key = round(self._scale(), 3)
         geometry = (offer.get("boxes"), offer.get("padded"), self.origin.x(), self.origin.y(),
-                    self.target_h, round(self._scale(), 3), self.size())
+                    self.target_h, scale_key, self.size())
+        previous = self._painted
+        moved = previous is None or previous[0] != geometry
+
+        unread = offer.get("unread_since") or ()
+        has_active_unread = False
+        if unread:
+            now = time.monotonic()
+            prev_cards = previous[1] if previous is not None else {}
+            for r in ev.get("slots") or ():
+                idx = r.get("index", -1)
+                if 0 <= idx < len(unread) and not r.get("augment_id") and unread[idx] is not None:
+                    prev_entry = prev_cards.get(idx)
+                    if now - unread[idx] < READING_S or (prev_entry is not None and prev_entry[0][0] == "识别中…"):
+                        has_active_unread = True
+                        break
+
+        settings = snap.get("settings") or {}
+        icons_ver = getattr(self.icons, "version", None) if self.icons is not None else None
+        fast_key = (
+            geometry,
+            ev.get("hero_id"),
+            ev.get("slots"),
+            ev.get("sources"),
+            offer.get("pending_columns"),
+            settings.get("show_winrate", True),
+            settings.get("badge_position"),
+            icons_ver,
+        )
+        if not moved and not has_active_unread and self._fast_key is not None and self._fast_key == fast_key:
+            if self._layout_cache is not None:
+                self._layout_cache = (snap, *self._layout_cache[1:])
+            return
+
+        layout = self._badge_layout(snap)
+        self._layout_cache = (snap, self.origin.x(), self.origin.y(), self.target_h, scale_key, layout)
+        self._fast_key = copy.deepcopy(fast_key) if not has_active_unread else None
+
         cards = {}
         factor = _unit(self.target_h) / self._scale()
-        for r, label, color, lines, badge, hint_rect, *_ in self._badge_layout(snap):
+        for r, label, color, lines, badge, hint_rect, *_ in layout:
+            hint = r.get("item_hint")
+            hint_win = settings.get("show_winrate", True) if hint else None
+            visual = (label, color.rgba(), lines, hint, hint_win, badge, hint_rect)
+            index = r["index"]
+            before = None if moved else previous[1].get(index)
+            if before is not None and before[0] == visual:
+                cards[index] = before
+                continue
             region = QRegion()
             for bounds in (badge, hint_rect):
                 if bounds is not None:
                     logical = QRectF(bounds.x()*factor, bounds.y()*factor,
                                      bounds.width()*factor, bounds.height()*factor)
                     region |= logical.toAlignedRect().adjusted(-2, -2, 2, 2)
-            hint = r.get("item_hint")
-            hint_win = snap.get("settings", {}).get("show_winrate", True) if hint else None
-            visual = (label, color.rgba(), lines, hint, hint_win, badge, hint_rect)
-            cards[r["index"]] = (copy.deepcopy(visual), region)
-        previous = self._painted
-        self._painted = (copy.deepcopy(geometry), cards)
-        if previous is None or previous[0] != geometry:
+            cards[index] = (copy.deepcopy(visual), region)
+        self._painted = (copy.deepcopy(geometry) if moved else previous[0], cards)
+        if moved:
             self.update()
         else:
             dirty = QRegion()
             for index in previous[1].keys() | cards.keys():
                 before, after = previous[1].get(index), cards.get(index)
-                if before is None or after is None or before[0] != after[0]:
+                if before is not after:
                     if before is not None:
                         dirty |= before[1]
                     if after is not None:
@@ -284,11 +384,10 @@ class BadgeLayer(_Layer):
         # 下面都按「1080P 像素」算：标签大小跟着卡片走
         unit = _unit(self.target_h)
         ox, oy = self.origin.x(), self.origin.y()
-        f_big = QFont("Microsoft YaHei UI", 12, QFont.Bold)
-        f_small = QFont("Microsoft YaHei UI", 9)
-        fm_big, fm_small = QFontMetrics(f_big, self), QFontMetrics(f_small, self)
+        fm_big, fm_small = self._font_metrics()
         boxes = offer.get("boxes") or []
         known = [b for b in boxes if b]
+        best_evidence_fn = getattr(recommend, "best_evidence", None)
         items = []
         for r in ev["slots"]:
             i = r["index"]
@@ -318,8 +417,8 @@ class BadgeLayer(_Layer):
             lines = []
             if r.get("score") is not None:
                 s = f"{r['score']:+.1f}"
-                if show_win and recommend.win_text(r):
-                    s += " · " + recommend.win_text(r)
+                if show_win and (win_label := recommend.win_text(r)):
+                    s += " · " + win_label
                 lines.append(s)
             meta = []
             if r.get("rarity") and r.get("rank"):
@@ -330,13 +429,16 @@ class BadgeLayer(_Layer):
             if r.get("basis") == "tier_only":
                 meta.append("按官方层级")
             if r.get("basis") == "pbe" and r.get("pbe_games"):  # 新海克斯先用测试服数据：直接给局数和胜率，看得出高低
-                meta.append(f"测试服 {r['pbe_games']} 局 胜率{_pct(r['pbe_win'])}")
+                pbe_rate = f" 胜率{_pct(r['pbe_win'])}" if show_win else ""
+                meta.append(f"测试服 {r['pbe_games']} 局{pbe_rate}")
             if r.get("thin") == "few" or r.get("sample_warning") and r.get("thin") != "too_few":
                 meta.insert(0, "样本偏少")
             if not ev.get("hero_id"):  # 只在浮窗里写的话进游戏 5 秒就收起，玩家常常不知道是按全英雄算的
                 meta.insert(0, "未识别英雄 · 按全英雄数据")
             if meta:
                 lines.append(" · ".join(meta))
+            if callable(best_evidence_fn) and (evidence := best_evidence_fn(r, ev.get("sources") or {})):
+                lines.append(evidence)
             # 标题框只是标题文字那么宽（还没校准时）：字长的（尊我为王那句）按字撑开，不让底框比字窄
             w = max(170.0, x1 - x0, fm_big.horizontalAdvance(label) + 20,
                     max((fm_small.horizontalAdvance(ln) for ln in lines), default=0) + 16)
@@ -354,44 +456,97 @@ class BadgeLayer(_Layer):
                 shift = min(12.0, max(0.0, title_pad)) if offer.get("padded") else 0.0
                 rect = QRect(int(cx - w / 2), int(y0 - 4 + shift - h), int(w), int(h))
             hint = r.get("item_hint")
-            hr = self._item_hint_rect(hint, cx, y0, yc, rect, below, snap.get("settings", {}).get("show_winrate", True)) if hint else None
+            hr = self._item_hint_rect(hint, cx, y0, yc, rect, below, show_win, fm=fm_small) if hint else None
             result.append((r, label, color, lines, rect, hr, cx, y0, yc))
         return result
 
-    def paintEvent(self, _):
+    def paintEvent(self, event):
         snap = self.snapshot
         if not snap.get("evaluation") or not snap.get("offer"):
             win.set_drawn(type(self).__name__, [])
             return
         show_win = snap.get("settings", {}).get("show_winrate", True)
-        below = snap.get("settings", {}).get("badge_position") == "bottom"
         unit = _unit(self.target_h)
+        scale = self._scale()
+        factor = unit / scale
+        scale_key = round(scale, 3)
+        cache = self._layout_cache
+        if (cache is not None and cache[0] is snap
+                and cache[1] == self.origin.x() and cache[2] == self.origin.y()
+                and cache[3] == self.target_h and cache[4] == scale_key):
+            layout = cache[5]
+        else:
+            layout = self._badge_layout(snap)
+        clip_region = event.region() if event is not None else QRegion()
+        has_clip = not clip_region.isEmpty()
+
+        def _needs_paint(bounds: QRect | None) -> bool:
+            if not has_clip or bounds is None:
+                return True
+            logical = QRectF(bounds.x() * factor, bounds.y() * factor,
+                             bounds.width() * factor, bounds.height() * factor).toAlignedRect().adjusted(-3, -3, 3, 3)
+            return clip_region.intersects(logical)
+
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.scale(unit / self._scale(), unit / self._scale())
-        f_big = QFont("Microsoft YaHei UI", 12, QFont.Bold)
-        f_small = QFont("Microsoft YaHei UI", 9)
-        fm_small = QFontMetrics(f_small, self)
+        p.scale(factor, factor)
+        f_big, f_small, f_small_bold = self._f_big, self._f_small, self._f_small_bold
+        _, fm_small = self._font_metrics()
         drawn = []
-        for r, label, color, lines, rect, hr, cx, y0, yc in self._badge_layout(snap):
+        top_tints = {
+            "best": QColor(16, 36, 32, 232),
+            "ok": QColor(15, 28, 46, 230),
+            "reroll": QColor(36, 18, 24, 230),
+        }
+        for r, label, color, lines, rect, hr, cx, y0, yc in layout:
             drawn.append(rect)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(10, 12, 16, 215))
-            p.drawRoundedRect(rect, 6, 6)
-            p.setPen(QPen(color, 2 if r["verdict"] == "best" else 1))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
-            p.setFont(f_big)
-            p.setPen(color)
-            p.drawText(QRect(rect.x(), rect.y() + 4, rect.width(), 24), Qt.AlignHCenter, label)
-            p.setFont(f_small)
-            p.setPen(QColor(225, 228, 235))
-            for k, ln in enumerate(lines):
-                p.drawText(QRect(rect.x() + 4, rect.y() + 28 + 18 * k, rect.width() - 8, 18), Qt.AlignHCenter, ln)
             hint = r.get("item_hint")
-            if hint:
-                self._paint_item_hint(p, hint, hr, fm_small, show_win)
+            if hint and hr is not None:
                 drawn.append(hr)
+            if _needs_paint(rect):
+                verdict = r["verdict"]
+                is_best = verdict == "best"
+                rf = QRectF(rect)
+
+                # 曜石微渐变底色 + 顶部语义光带（裁切到同一圆角内，不越出 rect 边界）
+                clip_path = QPainterPath()
+                clip_path.addRoundedRect(rf, 8, 8)
+                p.save()
+                p.setClipPath(clip_path)
+                grad = QLinearGradient(rf.topLeft(), rf.bottomLeft())
+                grad.setColorAt(0.0, top_tints.get(verdict, QColor(18, 25, 38, 228)))
+                grad.setColorAt(1.0, QColor(9, 13, 21, 236))
+                p.fillRect(rf, grad)
+                p.fillRect(QRectF(rf.left(), rf.top(), rf.width(), 2.6 if is_best else 2.0), color)
+                p.restore()
+
+                # 精致外框与极细内高光（best 保持精确 QColor(95, 211, 141)）
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(255, 255, 255, 22), 1))
+                p.drawRoundedRect(rf.adjusted(1.5, 1.5, -1.5, -1.5), 7, 7)
+                p.setPen(QPen(color, 1.8 if is_best else 1.2))
+                p.drawRoundedRect(rf.adjusted(0.8, 0.8, -0.8, -0.8), 8, 8)
+
+                p.setFont(f_big)
+                p.setPen(color)
+                p.drawText(QRect(rect.x(), rect.y() + 5, rect.width(), 24), Qt.AlignHCenter, label)
+                for k, ln in enumerate(lines):
+                    if k == 0:
+                        p.setFont(f_small_bold)
+                        p.setPen(QColor(242, 246, 253))
+                    elif "样本偏少" in ln or "未识别英雄" in ln:
+                        p.setFont(f_small)
+                        p.setPen(QColor(240, 201, 117))
+                    elif k == 1:
+                        p.setFont(f_small)
+                        p.setPen(QColor(180, 194, 214))
+                    else:
+                        p.setFont(f_small)
+                        p.setPen(QColor(217, 193, 138))
+                    p.drawText(QRect(rect.x() + 4, rect.y() + 28 + 18 * k, rect.width() - 8, 18), Qt.AlignHCenter, ln)
+            if hint and hr is not None and _needs_paint(hr):
+                p.setFont(f_small)
+                self._paint_item_hint(p, hint, hr, fm_small, show_win)
         p.end()
         self._publish(drawn, unit)
 
@@ -415,18 +570,20 @@ class BadgeLayer(_Layer):
             parts.append(f"{row['games']:,}局")
         return " · ".join(parts)
 
-    def _item_hint_rect(self, hint, cx, y0, yc, badge, badge_below, show_win=True):
+    def _item_hint_rect(self, hint, cx, y0, yc, badge, badge_below, show_win=True, fm=None):
         """命运之武器的装备提示：大小只包住内容，不盖说明文字。
         标签在标题上方时，提示放卡片底部空白处；标签在底部时，那块空白放不下，提示改放标题上方的图标区域。"""
         title_bottom = int(2 * yc - y0 + 4)  # 标题框下沿
         bottom = badge.y() - 6 if badge_below else int(yc + BOTTOM_EDGE - 8)
-        fm = QFontMetrics(QFont("Microsoft YaHei UI", 9), self)
+        if fm is None:
+            _, fm = self._font_metrics()
         rows = hint["items"][:3]
         if not rows:  # 没有够格的装备：说明照常显示，只在底部写一行
             width = min(badge.width(), fm.horizontalAdvance(hint.get("note") or "") + 2 * HINT_PAD)
             return QRect(int(cx - width / 2), bottom - HINT_NOTE_H, width, HINT_NOTE_H)
         widest = max(fm.horizontalAdvance(hint_title(hint)), *(
-            HINT_ICON + 6 + fm.horizontalAdvance(self._item_hint_label(row)) + 12 + fm.horizontalAdvance(self._item_hint_stat(row, hint, show_win))
+            HINT_ICON + 6 + fm.horizontalAdvance(self._item_hint_label(row)) + 12
+            + fm.horizontalAdvance(self._item_hint_stat(row, hint, show_win))
             for row in rows))
         width = min(badge.width(), widest + 2 * HINT_PAD)
         height = HINT_HEAD_H + HINT_ROW_H * len(rows) + 4
@@ -434,35 +591,49 @@ class BadgeLayer(_Layer):
         return QRect(int(cx - width / 2), top, width, height)
 
     def _paint_item_hint(self, p, hint, rect, fm, show_win):
-        p.setPen(Qt.NoPen)
+        rf = QRectF(rect)
+        p.setPen(QPen(QColor(200, 170, 110, 125), 1))
         p.setBrush(HINT_BG)
-        p.drawRoundedRect(rect, 6, 6)
+        p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
         rows = hint["items"][:3]
         if not rows:
-            p.setPen(QColor(170, 176, 190))
+            p.setPen(QColor(176, 188, 206))
             p.drawText(rect, Qt.AlignCenter, hint.get("note") or "")
             return
         x, width = rect.x() + HINT_PAD, rect.width() - 2 * HINT_PAD
-        p.setPen(QColor(231, 195, 90))
-        p.drawText(QRect(x, rect.y() + 4, width, 18), Qt.AlignLeft, hint_title(hint))
+        row_font = p.font() if hasattr(p, "font") else None
+        if row_font is not None and hasattr(p, "setFont"):
+            p.setFont(self._f_hint_title)
+        p.setPen(QColor(240, 214, 138))
+        p.drawText(QRect(x, rect.y() + 3, width, 18), Qt.AlignLeft, hint_title(hint))
+        if hasattr(p, "drawLine"):
+            p.setPen(QPen(QColor(200, 170, 110, 55), 1))
+            p.drawLine(x, rect.y() + HINT_HEAD_H - 2, x + width, rect.y() + HINT_HEAD_H - 2)
+        if row_font is not None and hasattr(p, "setFont"):
+            p.setFont(row_font)
         row_h = min(HINT_ROW_H, (rect.height() - HINT_HEAD_H - 4) // len(rows))
         for i, row in enumerate(rows):
             y = rect.y() + HINT_HEAD_H + i * row_h
             size = min(HINT_ICON, row_h - 4)
             path = self.icons.local("item", row["item"], row.get("icon")) if self.icons else None
-            image = QPixmap(path) if path else QPixmap()
+            image = self._cached_pixmap(path)
             if not image.isNull():
-                p.drawPixmap(QRect(x, y, size, size), image)
+                icon_rect = QRect(x, y, size, size)
+                p.drawPixmap(icon_rect, image)
+                if hasattr(p, "drawRect"):
+                    p.setPen(QPen(QColor(200, 170, 110, 130), 1))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRect(icon_rect)
             text_x = x + size + 6
             text_w = x + width - text_x
             stat = self._item_hint_stat(row, hint, show_win)
             stat_w = min(fm.horizontalAdvance(stat), text_w)
-            p.setPen(QColor(240, 240, 245))
+            p.setPen(QColor(242, 245, 251))
             name_w = max(0, text_w - stat_w - 12)
             p.drawText(QRect(text_x, y + 2, name_w, 18), Qt.AlignLeft,
                        fm.elidedText(self._item_hint_label(row), Qt.ElideRight, name_w))
             delta = row.get("delta") if show_win else None
-            p.setPen(QColor(190, 196, 208) if delta is None or round(delta, 1) == 0
+            p.setPen(QColor(186, 198, 216) if delta is None or round(delta, 1) == 0
                      else QColor(95, 211, 141) if delta > 0 else QColor(255, 122, 107))
             p.drawText(QRect(x + width - stat_w, y + 2, stat_w, 18), Qt.AlignRight,
                        fm.elidedText(stat, Qt.ElideRight, stat_w))
@@ -491,7 +662,9 @@ def champ_select_summary(cs: dict, show_win: bool = True) -> str:
     bench = sorted(cs.get("bench") or [], key=lambda b: -(b.get("win") or 0))
     items = []
     for b in bench:
-        txt = f"{b.get('name') or b['hero_id']} {b.get('grade') or ''}"
+        bname = escape(str(b.get("name") or b["hero_id"]))
+        bgrade = escape(str(b.get("grade") or ""))
+        txt = f"{bname} {bgrade}"
         if show_win and b.get("win") is not None:
             txt += f" {_pct(b['win'])}"
         if my_win is not None and b.get("win") is not None and b["win"] > my_win:
@@ -500,11 +673,14 @@ def champ_select_summary(cs: dict, show_win: bool = True) -> str:
     if cs.get("cards"):
         cards = sorted(cs["cards"], key=lambda c: -(c.get("win") or 0))
         return "开局选英雄：" + "、".join(
-            f"{c.get('name') or c['hero_id']} {c.get('grade') or ''}{' ' + _pct(c.get('win')) if show_win else ''}"
+            f"{escape(str(c.get('name') or c['hero_id']))} {escape(str(c.get('grade') or ''))}"
+            f"{' ' + _pct(c.get('win')) if show_win else ''}"
             for c in cards)
     head = "待选栏"
     if mine:
-        head += f"（你：{mine.get('name')} {mine.get('grade') or ''}{' ' + _pct(my_win) if show_win else ''}）"
+        mname = escape(str(mine.get("name") or ""))
+        mgrade = escape(str(mine.get("grade") or ""))
+        head += f"（你：{mname} {mgrade}{' ' + _pct(my_win) if show_win else ''}）"
     return f"{head}：" + "、".join(items)
 
 
@@ -519,6 +695,23 @@ class ChampSelectLayer(_Layer):
         super().__init__()
         self.cs: dict | None = None
         self.show_win = True
+        self._font_cache: dict[int, tuple[QFont, QFont, QFontMetrics, int]] = {}
+
+    def _fonts_for(self, px: int) -> tuple[QFont, QFont, QFontMetrics, int]:
+        entry = self._font_cache.get(px)
+        if entry is None:
+            big = QFont("Microsoft YaHei UI")
+            big.setPixelSize(px)
+            big.setBold(True)
+            small = QFont("Microsoft YaHei UI")
+            small.setPixelSize(max(9, int(px * 0.85)))
+            fm_big = QFontMetrics(big)
+            gap = fm_big.horizontalAdvance(" ")
+            if len(self._font_cache) >= 32:
+                self._font_cache.clear()
+            entry = (big, small, fm_big, gap)
+            self._font_cache[px] = entry
+        return entry
 
     def update_from(self, snap: dict, rect, hwnd: int = 0) -> None:
         cs = snap.get("champ_select")
@@ -526,10 +719,11 @@ class ChampSelectLayer(_Layer):
             self.cs = None
             self.hide()
             return
-        self.show_win = snap.get("settings", {}).get("show_winrate", True)
+        show_win = snap.get("settings", {}).get("show_winrate", True)
         self._place(rect, hwnd)
-        if cs != self.cs:
-            self.cs = cs
+        if cs != self.cs or show_win != self.show_win:
+            self.show_win = show_win
+            self.cs = copy.deepcopy(cs)
             self.update()
 
     def paintEvent(self, _):
@@ -558,52 +752,55 @@ class ChampSelectLayer(_Layer):
                 pw = x1 - x0
                 # 字号跟头像大小走：不同分辨率、缩放比例、客户端尺寸下比例一致
                 px = max(9, int(pw * {"bench": 0.24, "team": 0.21, "cards": 0.1}[kind]))
-                big = QFont("Microsoft YaHei UI")
-                big.setPixelSize(px)
-                big.setBold(True)
-                small = QFont("Microsoft YaHei UI")
-                small.setPixelSize(max(9, int(px * 0.85)))
-                win = s.get("win")
-                win_txt = _pct(win) if self.show_win else ""
+                big, small, fm_w, gap = self._fonts_for(px)
+                win_val = s.get("win")
+                win_txt = _pct(win_val) if self.show_win else ""
                 grade = s.get("grade") or ""
                 if kind == "bench":
                     color = QColor(95, 211, 141) if s in better else QColor(215, 218, 226)
                     r = QRect(int(x0 - 4), int(y1 + 2), int(pw + 8), int(px * 1.45))
                 elif kind == "cards":  # 卡片正下方
-                    color = win_color(win)
+                    color = win_color(win_val)
                     r = QRect(int(x0 + pw * 0.07), int(y1 + 6), int(pw * 0.86), int(px * 3.0))
                 else:
-                    color = win_color(win)
+                    color = win_color(win_val)
                     r = QRect(int(x1 + pw * 1.9), int((y0 + y1) / 2 - px * 1.5), int(pw * 1.2), int(px * 3.0))
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(10, 12, 16, 225))
-                p.drawRoundedRect(r, 4, 4)
+                rf = QRectF(r)
+                grad = QLinearGradient(rf.topLeft(), rf.bottomLeft())
+                grad.setColorAt(0.0, QColor(16, 24, 38, 232))
+                grad.setColorAt(1.0, QColor(9, 13, 21, 236))
+                p.setPen(QPen(QColor(54, 72, 99, 185), 1))
+                p.setBrush(grad)
+                p.drawRoundedRect(rf.adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
                 drawn.append(r)
                 if s is best or s is best_card:
-                    gold = QPen(QColor(240, 200, 90), 2)
+                    gold = QPen(QColor(240, 214, 138), 1.8)
                     p.setPen(gold)
                     p.setBrush(Qt.NoBrush)
-                    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 4, 4)
+                    p.drawRoundedRect(rf.adjusted(1, 1, -1, -1), 5, 5)
                     frame = QRect(int(x0) - 2, int(y0) - 2, int(pw) + 4, int(y1 - y0) + 4)
+                    p.setPen(QPen(QColor(200, 170, 110, 110), 3))
+                    p.drawRect(frame)
+                    p.setPen(QPen(QColor(240, 214, 138), 1.6))
                     p.drawRect(frame)
                     # 金框只登记四条边（中间是头像，识别要看）
                     drawn += [QRect(frame.x(), frame.y(), frame.width(), 2), QRect(frame.x(), frame.bottom() - 1, frame.width(), 2),
                               QRect(frame.x(), frame.y(), 2, frame.height()), QRect(frame.right() - 1, frame.y(), 2, frame.height())]
                 line = QRect(r.x(), r.y() + (int(px * 0.15) if kind != "bench" else 0), r.width(), int(px * 1.45))
                 # 第一行：评级字母（按评级着色）+ 胜率
-                fm_w = QFontMetrics(big)
-                gap = fm_w.horizontalAdvance(" ")
-                tw = fm_w.horizontalAdvance(grade) + (gap if grade and win_txt else 0) + fm_w.horizontalAdvance(win_txt)
+                grade_w = fm_w.horizontalAdvance(grade) if grade else 0
+                win_w = fm_w.horizontalAdvance(win_txt) if win_txt else 0
+                tw = grade_w + (gap if grade and win_txt else 0) + win_w
                 x = line.x() + (line.width() - tw) / 2
                 p.setFont(big)
                 if grade:
                     p.setPen(GRADE_COLOR.get(grade, QColor(200, 200, 200)))
-                    p.drawText(QRect(int(x), line.y(), fm_w.horizontalAdvance(grade) + 2, line.height()),
+                    p.drawText(QRect(int(x), line.y(), grade_w + 2, line.height()),
                                Qt.AlignVCenter | Qt.AlignLeft, grade)
-                    x += fm_w.horizontalAdvance(grade) + gap
+                    x += grade_w + gap
                 if win_txt:
                     p.setPen(color)
-                    p.drawText(QRect(int(x), line.y(), fm_w.horizontalAdvance(win_txt) + 2, line.height()),
+                    p.drawText(QRect(int(x), line.y(), win_w + 2, line.height()),
                                Qt.AlignVCenter | Qt.AlignLeft, win_txt)
                 if kind == "team":
                     is_me = s["hero_id"] == cs.get("mine")
@@ -637,6 +834,46 @@ def client_badge(rect) -> tuple[int, int, int]:
     return round(rect.right - right * s), round(rect.top + top * s), round(size * s)
 
 
+def _monitor_work_rect(rect: win.Rect) -> win.Rect | None:
+    """Windows 桌面下按物理矩形查找所在显示器的工作区（物理像素，排除任务栏）。"""
+    if not win.IS_WINDOWS:
+        return None
+    app = QGuiApplication.instance()
+    if app is None or app.platformName() != "windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        u = ctypes.windll.user32
+        rc = wintypes.RECT(rect.left, rect.top, rect.right, rect.bottom)
+        u.MonitorFromRect.argtypes = (ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
+        u.MonitorFromRect.restype = wintypes.HANDLE
+        hmon = u.MonitorFromRect(ctypes.byref(rc), 2)  # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        u.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_MONITORINFO))
+        u.GetMonitorInfoW.restype = wintypes.BOOL
+        if not u.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        w = info.rcWork
+        if w.right <= w.left or w.bottom <= w.top:
+            return None
+        return win.Rect(w.left, w.top, w.right - w.left, w.bottom - w.top)
+    except (OSError, AttributeError):
+        return None
+
+
 class ControlPanel(QWidget):
     """右上角的小按钮 + 可展开详情。选英雄阶段跟随客户端窗口，进游戏后跟随游戏窗口。
 
@@ -646,17 +883,35 @@ class ControlPanel(QWidget):
 
     # 详情的背景（详情里的「背景」按钮，1.2.0）。Qt 把 8 位颜色读成 #AARRGGBB：1.1.9 起写的
     # #101318ee 实际是透明度 0x10（约 6%）的蓝色，详情几乎是透明的，玩家说看不清字。「透明」保持这个样子（1.1.9），
-    # 半透明约 70%，不透明 100%，颜色都是本来想要的 #101318
-    PANEL_BG = {"standard": "#101318ee", "dark": "#b3101318", "solid": "#ff101318"}
+    # 半透明约 83%（兼顾视野透感与文字对比），不透明 100%，底色采用海克斯曜石蓝黑
+    PANEL_BG = {"standard": "#101318ee", "dark": "#d40c121c", "solid": "#ff0d131d"}
     bg_picked = Signal(str)  # 详情里点了「背景」按钮：要换成的那档，主界面存设置、生效
-    STYLE_BODY = ("QWidget#body{background:%s;border:1px solid #2c3240;border-radius:8px}"
-                  "QLabel{color:#e6e8ee;font:12px 'Microsoft YaHei UI'}"
-                  "QLineEdit{background:#0c0e12;color:#e6e8ee;border:1px solid #2c3240;border-radius:4px;padding:3px 6px}"
-                  "QPushButton{background:#1b2130;color:#e6e8ee;border:1px solid #2c3240;border-radius:4px;padding:2px 8px}"
-                  "QPushButton:hover{border-color:#62a8ff}")
+    STYLE_BODY = (
+        "QWidget#body{background:%s;border:1px solid #7a6238;border-radius:10px}"
+        "QScrollArea#infoScroll{background:transparent;border:none}"
+        "QScrollArea#infoScroll > QWidget > QWidget,QScrollArea#infoScroll QWidget#qt_scrollarea_viewport{background:transparent}"
+        "QLabel{color:#eef2f8;background:transparent;font:12px 'Microsoft YaHei UI'}"
+        "QLineEdit{background:#090e17;color:#eef2f8;border:1px solid #2c3e59;border-radius:6px;padding:4px 8px;"
+        "font:12px 'Microsoft YaHei UI';selection-background-color:#36507a;selection-color:#ffffff}"
+        "QLineEdit:focus{border-color:#c8aa6e}"
+        "QPushButton{background:#162032;color:#e6ebf4;border:1px solid #2e405c;border-radius:6px;padding:3px 10px;font:12px 'Microsoft YaHei UI'}"
+        "QPushButton:hover{border-color:#c8aa6e;color:#f0d68a;background:#1e2c44}"
+        "QPushButton#confirmBtn{background:#2c2313;color:#f0d68a;border:1px solid #c8aa6e;font-weight:600}"
+        "QPushButton#confirmBtn:hover{background:#3e3119;border-color:#f0d68a;color:#fff3c7}"
+        "QPushButton#chipBtn{background:rgba(200,170,110,0.12);color:#f0d68a;border:1px solid rgba(200,170,110,0.38);border-radius:10px;padding:2px 8px}"
+        "QPushButton#chipBtn:hover{background:rgba(200,170,110,0.24);border-color:#f0d68a}"
+        "QPushButton#bgBtn{background:rgba(16,23,36,0.82);color:#b2c2d9;border:1px solid #30425d;border-radius:6px;padding:2px 9px;font-size:11px}"
+        "QPushButton#bgBtn:hover{border-color:#c8aa6e;color:#f0d68a}"
+        "QFrame#divider{background:#26364e;max-height:1px;min-height:1px}"
+        + theme.SCROLLBAR_QSS
+        + theme.TOOLTIP_QSS
+    )
 
-    BTN_STYLE = ("QPushButton{background:#171a21ee;color:#e7c35a;border:1px solid #3a4150;border-radius:%dpx}"
-                 "QPushButton:hover{border-color:#62a8ff}")
+    BTN_STYLE = (
+        "QPushButton{background:#e60d1420;color:#f0d68a;border:1.5px solid #c8aa6e;border-radius:%dpx}"
+        "QPushButton:hover{background:#f2182538;border-color:#f0d68a}"
+        + theme.TOOLTIP_QSS
+    )
 
     def __init__(self, engine, corner: str = "top-right"):
         super().__init__()
@@ -683,11 +938,15 @@ class ControlPanel(QWidget):
         self._reveal_until = 0.0
         self._reveal_target = None
         self._names = {}
+        self._render_key = None
+        self._body_place_key = None
+        pal = _overlay_palette()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         from .mainwindow import app_icon
         self.btn = QPushButton()
+        self.btn.setPalette(pal)
         self.btn.setIcon(app_icon())
         self.btn.setIconSize(QSize(30, 30))
         self.btn.setToolTip("海克斯大乱斗助手：点击展开/收起")
@@ -705,45 +964,70 @@ class ControlPanel(QWidget):
         self.body = QWidget()
         self.body.setObjectName("body")
         self.body.setAttribute(Qt.WA_StyledBackground)
+        self.body.setPalette(pal)
         self.bg_level = "standard"
         self.body.setStyleSheet(self.STYLE_BODY % self.PANEL_BG[self.bg_level])
         self.body.setFixedWidth(360)
         bl = QVBoxLayout(self.body)
-        bl.setContentsMargins(10, 10, 10, 10)
-        bl.setSpacing(6)
+        bl.setContentsMargins(12, 11, 12, 10)
+        bl.setSpacing(7)
         # 英雄：识别结果 / 候选 / 搜索手动选
         self.hero_label = QLabel()
         self.hero_label.setTextFormat(Qt.RichText)
         self.hero_label.setWordWrap(True)
         self.cands = QHBoxLayout()
-        self.cands.setSpacing(4)
+        self.cands.setSpacing(5)
         self.search = QLineEdit()
+        self.search.setPalette(pal)
         self.search.setPlaceholderText("搜英雄手动选择：提莫 / 提百万 / tm")
         self._completer_ready = False
         self.search.returnPressed.connect(self._search_pick)
         self.search.installEventFilter(self)
         self.body_win.installEventFilter(self)  # 打字中途详情失去前台
         self.confirm_hero = QPushButton("确认")
+        self.confirm_hero.setObjectName("confirmBtn")
+        self.confirm_hero.setPalette(pal)
+        self.confirm_hero.setCursor(Qt.PointingHandCursor)
         self.confirm_hero.clicked.connect(self._search_pick)
         search_row = QHBoxLayout()
+        search_row.setSpacing(6)
         search_row.addWidget(self.search, 1)
         search_row.addWidget(self.confirm_hero)
         self.search_feedback = QLabel("未找到英雄，请输入英雄名或从候选项选择")
         self.search_feedback.setWordWrap(True)
-        self.search_feedback.setStyleSheet("color:#e7c35a")
+        self.search_feedback.setStyleSheet("color:#f0d68a")
         self.search_feedback.hide()
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFrameShape(QFrame.NoFrame)
         self.info = QLabel()
+        self.info.setPalette(pal)
         self.info.setTextFormat(Qt.RichText)
         self.info.setWordWrap(True)
+        self.info.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.info.setOpenExternalLinks(False)
         self.info.linkActivated.connect(self._link)
+        self.info.linkHovered.connect(self._hover_link)
+        self.info_scroll = QScrollArea()
+        self.info_scroll.setObjectName("infoScroll")
+        self.info_scroll.setPalette(pal)
+        self.info_scroll.setWidget(self.info)
+        self.info_scroll.setWidgetResizable(True)
+        self.info_scroll.setFrameShape(QFrame.NoFrame)
+        self.info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.info_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.info_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bl.addWidget(self.hero_label)
         bl.addLayout(self.cands)
         bl.addLayout(search_row)
         bl.addWidget(self.search_feedback)
-        bl.addWidget(self.info)
+        bl.addWidget(divider)
+        bl.addWidget(self.info_scroll, 1)
         # 详情的背景：点一下换下一档，只有这里能换（云控 features.overlay_bg 关了不显示）
         self.bg_btn = QPushButton()
+        self.bg_btn.setObjectName("bgBtn")
+        self.bg_btn.setPalette(pal)
+        self.bg_btn.setCursor(Qt.PointingHandCursor)
         self.bg_btn.setToolTip("详情的背景，点一下换：透明 → 半透明 → 不透明。\n"
                                "看不清字就换成不透明，会挡住后面的游戏画面。")
         self.bg_btn.clicked.connect(self._next_bg)
@@ -813,6 +1097,7 @@ class ControlPanel(QWidget):
 
     def hideEvent(self, e):
         self._typing_on = False
+        self._body_place_key = None
         self.body_win.hide()
         win.set_drawn("ControlPanel", [])
         super().hideEvent(e)
@@ -839,24 +1124,116 @@ class ControlPanel(QWidget):
             rects.append(win.Rect(r.left - 2, r.top - 2, r.width + 4, r.height + 4))
         win.set_drawn("ControlPanel", rects)
 
+    def _available_work_logical(self) -> QRect | None:
+        sc = self.screen() or QGuiApplication.primaryScreen()
+        return sc.availableGeometry() if sc is not None else None
+
+    def _available_work_physical(self, icon: win.Rect, k: float) -> win.Rect | None:
+        work = _monitor_work_rect(icon)
+        if work is not None:
+            return work
+        avail = self._available_work_logical()
+        if avail is None:
+            return None
+        return win.Rect(round(avail.left() * k), round(avail.top() * k),
+                        round(avail.width() * k), round(avail.height() * k))
+
+    def _fit_info_scroll_height(self, max_body_h: int) -> None:
+        """内容短时自适应高度无滚动条，超出可用高度时封顶滚动，保证底部背景按钮始终可见。"""
+        bl = self.body.layout()
+        m = bl.contentsMargins()
+        spacing = bl.spacing()
+        content_w = max(200, self.body.width() - m.left() - m.right())
+        other_h = m.top() + m.bottom()
+        visible_items = 0
+        for idx in range(bl.count()):
+            it = bl.itemAt(idx)
+            w = it.widget()
+            if w is self.info_scroll:
+                visible_items += 1
+                continue
+            if w is not None:
+                if w.isHidden():
+                    continue
+                visible_items += 1
+                h = w.heightForWidth(content_w) if w.hasHeightForWidth() else -1
+                if h < 0:
+                    h = w.sizeHint().height()
+                other_h += max(h, w.minimumSizeHint().height(), 0)
+            else:
+                lay_it = it.layout()
+                if lay_it is not None:
+                    has_vis = any(
+                        lay_it.itemAt(j).widget() is not None and not lay_it.itemAt(j).widget().isHidden()
+                        for j in range(lay_it.count())
+                    )
+                    if has_vis:
+                        visible_items += 1
+                        other_h += max(lay_it.sizeHint().height(), 0)
+        if visible_items > 1:
+            other_h += spacing * (visible_items - 1)
+        info_h = self.info.heightForWidth(content_w) if self.info.hasHeightForWidth() else -1
+        if info_h < 0:
+            info_h = self.info.sizeHint().height()
+        info_h = max(20, info_h)
+        max_info_h = max(60, max_body_h - other_h)
+        target_h = max_info_h if info_h > max_info_h else info_h + 2
+        if (self.info_scroll.minimumHeight() != target_h
+                or self.info_scroll.maximumHeight() != target_h
+                or self.info_scroll.height() != target_h):
+            self.info_scroll.setFixedHeight(target_h)
+
     def _place_body(self) -> None:
-        """详情窗口贴在图标下面：浮窗在右上角时右边和图标对齐，在左上角时左边对齐。"""
+        """详情窗口贴在图标下面：浮窗在右上角时右边和图标对齐，在左上角时左边对齐；高缩放或靠边时夹紧到屏幕可用区域内。"""
         bw = self.body_win
         if not self.expanded or not self.isVisible():
+            self._body_place_key = None
             if bw.isVisible():
                 bw.hide()
                 self._typing_on = False
                 self._no_activate()
                 self._publish()
             return
-        bw.adjustSize()
         k = self.devicePixelRatioF() or 1.0
         icon = win.window_rect(int(self.winId())) if win.IS_WINDOWS else None
+        content_sig = (
+            self.hero_label.text(),
+            tuple(self._cand_ids),
+            self.search_feedback.isHidden(),
+            self.info.text(),
+            self.bg_btn.isHidden(),
+            self.bg_btn.text(),
+            self.bg_level,
+        )
         if icon:
+            work_phys = self._available_work_physical(icon, k)
+            place_key = ("phys", content_sig, icon, work_phys, self.corner, round(k, 3))
+            if bw.isVisible() and place_key == self._body_place_key:
+                return
+            gap_phys = round(4 * k)
+            top_phys = icon.top + icon.height + gap_phys
+            if work_phys is not None:
+                if work_phys.top <= top_phys < work_phys.bottom:
+                    max_body_h_phys = max(round(180 * k), work_phys.bottom - top_phys - round(8 * k))
+                else:
+                    max_body_h_phys = max(round(180 * k), work_phys.height - round(16 * k))
+                max_body_h = max(160, int(max_body_h_phys / k))
+            else:
+                max_body_h = 900
+            self._fit_info_scroll_height(max_body_h)
+            bw.adjustSize()
             hb = int(bw.winId())
-            w, h = round(bw.width() * k), round(bw.height() * k)
+            w, h = round(bw.width() * k), min(round(bw.height() * k), round(max_body_h * k))
             x = icon.left + icon.width - w if self.corner == "top-right" else icon.left
-            target = win.Rect(x, icon.top + icon.height + round(4 * k), w, h)
+            if work_phys is not None and work_phys.width >= w:
+                icon_cx = icon.left + icon.width // 2
+                if work_phys.left <= icon_cx <= work_phys.right:
+                    x = max(work_phys.left, min(x, work_phys.right - w))
+            y = top_phys
+            if work_phys is not None and work_phys.top <= icon.top <= work_phys.bottom:
+                if y + h > work_phys.bottom:
+                    y = max(work_phys.top, work_phys.bottom - h)
+            target = win.Rect(x, y, w, h)
             if win.window_rect(hb) != target:
                 win.set_window_rect(hb, target)  # 还没显示时先摆好再显示，不会在别处闪一下
             if not bw.isVisible():
@@ -866,15 +1243,43 @@ class ControlPanel(QWidget):
                 if win.window_rect(hb) != target:  # Qt 显示时按它记的位置又挪了：摆回来
                     log.debug("浮窗详情：显示后位置 %s，应为 %s", _rect_text(win.window_rect(hb)), _rect_text(target))
                     win.set_window_rect(hb, target)
+            self._body_place_key = place_key
         else:
+            avail = self._available_work_logical()
+            self_geo = self.geometry()
+            place_key = ("qt", content_sig, self_geo, avail, self.corner)
+            if bw.isVisible() and place_key == self._body_place_key:
+                return
+            top_y = self.y() + self.height() + 4
+            if avail is not None:
+                if avail.top() <= top_y < avail.bottom():
+                    max_body_h = max(160, avail.bottom() - top_y - 8)
+                else:
+                    max_body_h = max(160, avail.height() - 16)
+            else:
+                max_body_h = 900
+            self._fit_info_scroll_height(max_body_h)
+            bw.adjustSize()
             x = self.x() + self.width() - bw.width() if self.corner == "top-right" else self.x()
-            bw.move(x, self.y() + self.height() + 4)
-            bw.show()
+            y = top_y
+            if avail is not None and avail.width() >= bw.width():
+                icon_cx = self.x() + self.width() // 2
+                if avail.left() <= icon_cx <= avail.right():
+                    x = max(avail.left(), min(x, avail.right() - bw.width() + 1))
+            if avail is not None and avail.top() <= self.y() <= avail.bottom():
+                if y + bw.height() > avail.bottom() + 1:
+                    y = max(avail.top(), avail.bottom() - bw.height() + 1)
+            if bw.pos() != QPoint(x, y):
+                bw.move(x, y)
+            if not bw.isVisible():
+                bw.show()
+            self._body_place_key = place_key
         self._publish()
 
     def toggle(self):
         self.expanded = not self.expanded
         self._away_since, self._hovered, self._auto_opened, self._hold_for_hero = None, False, False, False
+        self._body_place_key = None
         log.debug("浮窗%s", "展开" if self.expanded else "收起")
         self._place_body()
 
@@ -908,12 +1313,22 @@ class ControlPanel(QWidget):
     def _typing(self) -> bool:
         return self._typing_on and self.search.hasFocus()
 
+    def _cursor_over_panel(self) -> bool:
+        """判断鼠标是否在图标或展开的详情窗口上。Windows 下优先用物理像素，避免多屏混缩偏移。"""
+        windows = [self] + ([self.body_win] if self.body_win.isVisible() else [])
+        if win.IS_WINDOWS:
+            rects = [win.window_rect(int(w.winId())) for w in windows]
+            if any(r is not None for r in rects):
+                cx, cy = win.cursor_pos()
+                return any(r is not None and r.left <= cx < r.right and r.top <= cy < r.bottom for r in rects)
+        pos = QCursor.pos()
+        return any(w.frameGeometry().contains(pos) for w in windows)
+
     def auto_hide(self, phase, in_champ_select: bool = True) -> None:
         """展开后鼠标离开一段时间就收起。选英雄阶段自动展开的不收（进了游戏才开始计时）。"""
         if not self.expanded or not self.isVisible():
             return
-        pos = QCursor.pos()
-        if self.frameGeometry().contains(pos) or (self.body_win.isVisible() and self.body_win.frameGeometry().contains(pos)):
+        if self._cursor_over_panel():
             self._hovered, self._away_since = True, None
             return
         # 选英雄阶段自动展开的：一直开着，换英雄时内容跟着换；只有手动点图标收起，进游戏后再按时收起
@@ -940,6 +1355,10 @@ class ControlPanel(QWidget):
         self._completer_ready = True
 
     def _completer_pick(self, text):
+        comp = self.search.completer()
+        if comp is not None and comp.popup() is not None:
+            comp.popup().clearSelection()
+            comp.popup().setCurrentIndex(QModelIndex())
         hid = self._names.get(text)
         if hid:
             self.engine.set_hero(hid)
@@ -948,6 +1367,13 @@ class ControlPanel(QWidget):
             self.give_back_focus()
 
     def _search_pick(self):
+        comp = self.search.completer()
+        if comp is not None:
+            popup = comp.popup()
+            if popup is not None and popup.isVisible() and popup.currentIndex().isValid():
+                sel = popup.selectionModel()
+                if sel is None or sel.hasSelection():
+                    return
         t = self.search.text().strip()
         hid = self.engine.store.resolve_hero(self._names.get(t, t)) if t else None
         if not hid:
@@ -958,7 +1384,16 @@ class ControlPanel(QWidget):
         self.search_feedback.hide()
         self.give_back_focus()
 
+    def _hover_link(self, href: str) -> None:
+        tip = buildview.tooltip_from_href(href)
+        if tip:
+            QToolTip.showText(QCursor.pos(), tip, self.info)
+        else:
+            QToolTip.hideText()
+
     def _link(self, href):
+        if href.startswith("tip:"):
+            return
         if href == "rescan":
             self.engine.rescan()
             self.give_back_focus()
@@ -972,6 +1407,7 @@ class ControlPanel(QWidget):
         self.body.setStyleSheet(self.STYLE_BODY % self.PANEL_BG.get(level, self.PANEL_BG["standard"]))
         self._show_bg_btn()
         self.bg_btn.setVisible(shown)
+        self._body_place_key = None
 
     def _show_bg_btn(self) -> None:
         self.bg_btn.setText("背景：" + dict(OVERLAY_BGS).get(self.bg_level, "透明"))
@@ -980,12 +1416,14 @@ class ControlPanel(QWidget):
         codes = [code for code, _ in OVERLAY_BGS]
         self.bg_picked.emit(codes[(codes.index(self.bg_level) + 1) % len(codes)] if self.bg_level in codes else codes[0])
 
-    def _set_btn_size(self, d: int) -> None:
-        """图标按钮直径（逻辑像素）。"""
+    def _set_btn_size(self, d: int) -> bool:
+        """图标按钮直径（逻辑像素）。返回大小是否变化。"""
         if self.btn.width() != d:
             self.btn.setFixedSize(d, d)
             self.btn.setIconSize(QSize(round(d * 0.75), round(d * 0.75)))
             self.btn.setStyleSheet(self.BTN_STYLE % (d // 2))
+            return True
+        return False
 
     def _game_position(self, rect, width: int, scale: float) -> tuple[int, int]:
         x = rect.right - width - round(12 * scale) if self.corner == "top-right" else rect.left + round(12 * scale)
@@ -1024,8 +1462,9 @@ class ControlPanel(QWidget):
         self._sync_no_activate()
         badge = client_badge(rect) if in_client and rect is not None and self.corner == "top-right" else None
         k = self.devicePixelRatioF() or 1.0
-        self._set_btn_size(max(20, round(badge[2] / k)) if badge else GAME_BUTTON)
-        self.adjustSize()
+        btn_changed = self._set_btn_size(max(20, round(badge[2] / k)) if badge else GAME_BUTTON)
+        if btn_changed or self.size() != self.sizeHint():
+            self.adjustSize()
         if rect is not None and win.IS_WINDOWS:
             # 和标注层一样按物理像素摆
             hwnd = int(self.winId())
@@ -1049,7 +1488,9 @@ class ControlPanel(QWidget):
                 return
         if badge:
             bw = self.btn.width()
-            self.move(_logical(badge[0]) + bw // 2 - self.width(), _logical(badge[1]) - bw // 2)
+            tx, ty = _logical(badge[0]) + bw // 2 - self.width(), _logical(badge[1]) - bw // 2
+            if self.pos() != QPoint(tx, ty):
+                self.move(tx, ty)
             self._place_body()
             return
         if rect is not None:
@@ -1058,7 +1499,9 @@ class ControlPanel(QWidget):
             g = QGuiApplication.primaryScreen().availableGeometry()
             left, top, right = g.left(), g.top(), g.right()
         x = right - self.width() - 12 if self.corner == "top-right" else left + 12
-        self.move(x, top + 90)
+        ty = top + 90
+        if self.pos() != QPoint(x, ty):
+            self.move(x, ty)
         self._place_body()
 
     def _set_candidates(self, cands):
@@ -1072,6 +1515,8 @@ class ControlPanel(QWidget):
                 w.deleteLater()
         for c in cands[:5]:
             b = QPushButton(c.get("name") or c.get("id"))
+            b.setObjectName("chipBtn")
+            b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, hid=c.get("id"): (self.engine.set_hero(hid), self.give_back_focus()))
             self.cands.addWidget(b)
         self.cands.addStretch(1)
@@ -1105,17 +1550,15 @@ class ControlPanel(QWidget):
             return
         self._pin_over = True
         # 详情开着也一起收起（按需模式下按钮跟着隐藏）；没认出英雄、正在搜英雄、鼠标在浮窗上时不收
-        pos = QCursor.pos()
-        on_panel = self.frameGeometry().contains(pos) or (
-            self.body_win.isVisible() and self.body_win.frameGeometry().contains(pos))
-        if self.expanded and not self._hold_for_hero and not self._typing() and not on_panel:
+        if self.expanded and not self._hold_for_hero and not self._typing() and not self._cursor_over_panel():
             self.toggle()
         log.info("%s，游戏按钮不再固定显示", why)
 
     def update_from(self, snap: dict) -> None:
         # 选英雄阶段识别到新英雄时自动展开一次，方便看胜率、出装、加点
         hid = snap.get("hero_id")
-        if snap.get("phase") != "ingame":
+        phase = snap.get("phase")
+        if phase != "ingame":
             self._missing_hero_notified = False
         elif not hid and not self._missing_hero_notified:
             self._missing_hero_notified = True
@@ -1123,12 +1566,12 @@ class ControlPanel(QWidget):
                 self.toggle()
             self._hold_for_hero = True  # 本来就开着的也要留住，不然几秒后按时收起
             log.info("未识别到英雄，请手动选择")
-        if hid or snap.get("phase") != "ingame":
+        if hid or phase != "ingame":
             self._hold_for_hero = False  # 选好了（手动或补认出）、对局结束：照常按时收起
         if not hid:
             self._auto_opened_for = None  # 英雄清掉了（新的一把）：下一把同一个英雄也再自动展开
         self._first_offer_pin(snap)
-        if hid and snap.get("phase") == "client" and self._auto_opened_for != hid:
+        if hid and phase == "client" and self._auto_opened_for != hid:
             self._auto_opened_for = hid
             if not self.expanded:
                 log.debug("选英雄：认出英雄 %s，浮窗自动展开", hid)
@@ -1137,41 +1580,69 @@ class ControlPanel(QWidget):
         if not self.expanded:
             return
         self._ensure_completer()
-        show_win = snap.get("settings", {}).get("show_winrate", True)
+        self._set_candidates(snap.get("candidates") or [])
+        settings = snap.get("settings") or {}
+        show_win = settings.get("show_winrate", True)
+        on_demand = settings.get("overlay_on_demand", False) is True
         h = snap.get("hero")
         d = self.engine.hero_panel(hid) if hid else None
+        dd = snap.get("data", {})
+        status_html = data_status_html(dd)
+        icons_ver = getattr(self.engine.icons, "version", None) if self.engine.icons is not None else None
+        cs = snap.get("champ_select")
+        ev = snap.get("evaluation")
+        pending_cols = tuple((snap.get("offer") or {}).get("pending_columns") or ())
+        blank = bool(snap.get("vision", {}).get("blank"))
+        render_key = (
+            hid,
+            (h.get("name"), h.get("nick")) if isinstance(h, dict) else h,
+            (d.get("date"), d.get("data_revision"), d.get("official_revision"), d.get("official_origin")) if d else None,
+            icons_ver,
+            dd.get("band_effective"),
+            show_win,
+            phase,
+            on_demand,
+            self.corner,
+            cs,
+            ev,
+            pending_cols,
+            blank,
+            status_html,
+        )
+        if render_key == self._render_key:
+            return
+
         if h:
             r = (d or {}).get("rank") or {}
             b = self.engine.hero_brief(hid)
+            grade_hex = {"S": "#f0d68a", "A": "#5fd38d", "B": "#62a8ff", "C": "#b8c4d6", "D": "#ff7a6b"}
+            sep = " <span style='color:#44546d'>·</span> "
             rating = []
             if b.get("grade"):
-                rating.append(f"评级 {b['grade']}")
+                rating.append(f"<b style='color:{grade_hex.get(b['grade'], '#eef2f8')}'>评级 {escape(str(b['grade']))}</b>")
             if b.get("rank"):
-                rating.append(f"胜率第{b['rank']}/{b.get('total') or '?'}")
+                rating.append(f"<span style='color:#d4deed'>胜率第{b['rank']}/{b.get('total') or '?'}</span>")
             if show_win and r.get("win") is not None:
-                rating.append(f"胜率 {_pct(r['win'])}")
+                rating.append(f"<span style='color:#5fd38d'>胜率 {_pct(r['win'])}</span>")
             if r.get("pick") is not None:
-                rating.append(f"出场 {_pct(r['pick'])}")
-            head = self._with_hide_hint(h['name'], h['nick'], snap)
-            hero_html = head + ("" if head.startswith("<table") else "<br>") + ' · '.join(rating)
+                rating.append(f"<span style='color:#9aa8be'>出场 {_pct(r['pick'])}</span>")
+            head = self._with_hide_hint(h.get("name"), h.get("nick"), snap)
+            hero_html = head + ("" if head.startswith("<table") else "<br>") + sep.join(rating)
         else:
             hero_html = self._with_hide_hint(None, None, snap)
         if self.hero_label.text() != hero_html:
             self.hero_label.setText(hero_html)
-        self._set_candidates(snap.get("candidates") or [])
 
         parts = []
-        cs = snap.get("champ_select")
         if cs and (cs.get("bench") or cs.get("cards")):
             parts.append(champ_select_summary(cs, show_win))
-        ev = snap.get("evaluation")
         if ev:
-            waiting = any((snap.get("offer") or {}).get("pending_columns") or ())
+            waiting = any(pending_cols)
             advice = "卡片更新中，等待识别确认" if waiting else ev['advice']
-            parts.append(f"<b>{advice}</b>")
+            parts.append(f"<b style='color:#f0d68a'>{escape(str(advice))}</b>")
             pk = recommend.pentakill_text(ev.get("pentakill")) if not waiting else ""
             if pk:
-                parts.append(f"<span style='color:#c9a0ff'>{escape(pk)}</span>")
+                parts.append(f"<span style='color:#c89bff'>{escape(pk)}</span>")
         if d:
             parts.extend(buildview.lines(d, self.engine.icons, show_win, size=22, compact=True))
             sk = buildview.skills_line(d, show_win)
@@ -1180,13 +1651,20 @@ class ControlPanel(QWidget):
             top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
             top.sort(key=lambda a: -a["delta"])
             if top:
-                parts.append("推荐海克斯：" + "、".join(f"{a['name']}({a['delta']:+.1f})" for a in top[:5]))
-        if snap.get("vision", {}).get("blank"):
+                aug_items = " <span style='color:#44546d'>·</span> ".join(
+                    f"<span style='color:#eef2f8'>{escape(str(a['name']))}</span><b style='color:#5fd38d'>({a['delta']:+.1f})</b>"
+                    for a in top[:5])
+                parts.append(f"<b style='color:#c8aa6e'>推荐海克斯：</b>{aug_items}")
+        if blank:
             parts.append("<span style='color:#ff7a6b'>游戏可能是全屏模式，无法识别。请在游戏内设置-窗口模式中选择无边框/窗口。</span>")
-        parts.append(f"<span style='color:#8b93a7'>{data_status_html(snap.get('data', {}))}</span>")
-        parts.append("<a href='rescan' style='color:#62a8ff'>重新识别</a>　"
-                     "<a href='quit' style='color:#ff7a6b'>退出助手</a>")
-        html = "<br>".join(parts)
+        parts.append(f"<span style='color:#8092ab'>{status_html}</span>")
+        parts.append("<a href='rescan' style='color:#72b8ff;text-decoration:none'>重新识别</a>"
+                     " <span style='color:#44546d'>·</span> "
+                     "<a href='quit' style='color:#ff7a6b;text-decoration:none'>退出助手</a>")
+        html = "".join(f"<div style='margin:3px 0'>{p}</div>" for p in parts)
+        # buildview.lines 首次解包内置图标会同步推进 icons.version，当次已包含新图标路径，缓存键取最新 version
+        after_icons_ver = getattr(self.engine.icons, "version", None) if self.engine.icons is not None else None
+        self._render_key = copy.deepcopy((*render_key[:3], after_icons_ver, *render_key[4:]))
         if self.info.text() != html:
             self.info.setText(html)
             self._place_body()  # 详情变高：往下长，位置不变
@@ -1200,18 +1678,21 @@ class ControlPanel(QWidget):
         名字加称号太长（只有「烈娜塔 · 戈拉斯克 炼金男爵」）就不写称号，免得一行挤不下折断。"""
         on = snap.get("phase") == "ingame" and snap.get("settings", {}).get("overlay_on_demand", False) is True
         if name is None:
-            first = "<span style='color:#e7c35a'>未识别到英雄，请手动选择</span>"
+            first = "<b style='color:#f0d68a'>未识别到英雄，请手动选择</b>"
         else:
-            if on and len(name) + len(nick or "") > 11:
-                nick = ""
-            first = f"<b style='color:#e7c35a;font-size:14px'>{name}</b> {nick or ''}".rstrip()
+            name_s = str(name)
+            nick_s = str(nick or "")
+            if on and len(name_s) + len(nick_s) > 11:
+                nick_s = ""
+            nick_html = f" <span style='color:#9aa8be'>{escape(nick_s)}</span>" if nick_s else ""
+            first = f"<b style='color:#f3ebd8;font-size:15px'>{escape(name_s)}</b>{nick_html}"
         if not on:
             return first
         hint = self.HIDE_HINT if self.corner == "top-right" else self.HIDE_HINT_LEFT
         return ("<table width='100%' cellspacing='0' cellpadding='0'><tr>"
                 f"<td style='vertical-align:middle'>{first}</td>"
                 f"<td align='right' style='vertical-align:middle;padding-left:6px'>"
-                f"<p style='white-space:nowrap;color:#aab3c7;font-size:12px'>{hint}</p></td>"
+                f"<p style='white-space:nowrap;color:#9aa8be;font-size:12px'>{hint}</p></td>"
                 "</tr></table>")
 
 
@@ -1225,6 +1706,7 @@ class Overlay:
         self.panel = ControlPanel(engine, engine.settings.overlay_corner)
         self.visible = engine.settings.overlay
         self._bg = None
+        self._crashlog_ticks = 0
         self.apply_bg()
         self.hotkey = GameHotkey()
         self.hotkey.activated.connect(self._toggle_details)
@@ -1233,6 +1715,17 @@ class Overlay:
         self.timer = QTimer()
         self.timer.timeout.connect(self._tick)
         self.timer.start(250)
+
+    def close(self) -> None:
+        if hasattr(self, "timer"):
+            self.timer.stop()
+        if hasattr(self, "hotkey"):
+            self.hotkey.close()
+        for w in (getattr(self, "panel", None), getattr(self, "badges", None), getattr(self, "champ", None)):
+            if w is not None:
+                if hasattr(w, "body_win"):
+                    w.body_win.close()
+                w.close()
 
     def set_visible(self, on: bool):
         self.visible = on
@@ -1278,7 +1771,10 @@ class Overlay:
         return cloud.feature("panel_typing_in_game") and self.panel.owns_foreground()
 
     def _tick(self):
-        crashlog.enforce_limit()
+        ticks = getattr(self, "_crashlog_ticks", 0)
+        if ticks % 20 == 0:
+            crashlog.enforce_limit()
+        self._crashlog_ticks = ticks + 1
         if not getattr(self, "visible", True):
             self.hotkey.sync(self.engine.settings.overlay_hotkey, False)
             return

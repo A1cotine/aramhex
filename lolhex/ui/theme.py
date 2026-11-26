@@ -1,10 +1,8 @@
-"""主界面的外观：自己画，Win10、Win11 一个样。
+"""主界面的海克斯暗金（Hextech Obsidian & Gold）视觉体系：自己画，Win10、Win11 一个样。
 
-以前没有指定样式，Qt 按系统挑：Win11 用 windows11，Win10 退回 windowsvista（按钮、下拉框、标签页都是 Vista 的老样子）。
-现在统一用 Qt 自带的 Fusion 打底，再用样式表定颜色、圆角和间距，不依赖系统主题。
-
-只管主窗口、对话框、托盘菜单和提示框：选择器都限定在 QMainWindow#main / QDialog 里面，
-游戏里的浮窗（overlay.py）有自己的深色样式，这里一条都不能落到它身上。
+统一用 Qt 自带的 Fusion 打底，再用严格限域的样式表与暗金色板定颜色、圆角和间距，不依赖系统主题。
+只管主窗口（QMainWindow#main）、对话框（QDialog）、托盘菜单（QMenu#tray）和英雄搜索列表（QListView#heroPopup）；
+游戏里的浮窗（overlay.py）有自己的独立深色样式，这里一条规则都不能落到它身上。
 """
 
 from __future__ import annotations
@@ -15,93 +13,206 @@ from PySide6.QtCore import Qt, QTranslator
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QStyleFactory, QWidget
 
-BG = "#f2f4f8"
-CARD = "#ffffff"
-LINE = "#e1e6ee"
-FIELD = "#cfd6e2"
-TEXT = "#1d2433"
-MUTED = "#667085"
-ACCENT = "#2f6bd8"
-ACCENT_DARK = "#2558b8"
-GOOD = "#1f8f50"
-BAD = "#cf4436"
+# ---------- 海克斯暗金色板 Token ----------
+BG = "#0b1018"
+CARD = "#121a26"
+ELEVATED = "#172132"
+INPUT_BG = "#0b1019"
+LINE = "#1e2b3e"
+FIELD = "#2a3b55"
+GOLD_DIM = "#5e4c2e"
+TEXT = "#eef2f8"
+IVORY = "#f3ebd8"
+MUTED = "#9aa8be"
+ACCENT = "#c8aa6e"
+ACCENT_DARK = "#b08f52"
+ACCENT_BRIGHT = "#f0d68a"
+GOOD = "#5fd38d"
+BAD = "#ff7a6b"
+OK_BLUE = "#62a8ff"
+LINK_BLUE = "#72b8ff"
+PRISMATIC = "#c89bff"
+
 # 有的 Win10（精简系统、英文系统）界面字体是宋体或没有中文的 Segoe UI，所以写死顺序
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "Microsoft JhengHei UI", "Segoe UI")
 
+# 供浮窗（overlay.py）内部拼接的样式片段（不放入全局 _QSS，避免破坏作用域隔离）
+TOOLTIP_QSS = (
+    "QToolTip{background:#121a28;color:#f3ebd8;border:1px solid #5e4c2e;"
+    "border-radius:6px;padding:5px 8px;font-size:12px}"
+)
+
+SCROLLBAR_QSS = (
+    "QScrollBar:vertical{background:transparent;width:8px;margin:2px 1px 2px 1px}"
+    "QScrollBar::handle:vertical{background:#27364d;min-height:28px;border-radius:4px}"
+    "QScrollBar::handle:vertical:hover{background:#c8aa6e}"
+    "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical,"
+    "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;height:0px}"
+    "QScrollBar:horizontal{background:transparent;height:8px;margin:1px 2px 1px 2px}"
+    "QScrollBar::handle:horizontal{background:#27364d;min-width:28px;border-radius:4px}"
+    "QScrollBar::handle:horizontal:hover{background:#c8aa6e}"
+    "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal,"
+    "QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:transparent;width:0px}"
+)
+
+# 注意：_QSS 中每条规则的每个选择器必须严格以
+# ("QMainWindow#main", "QDialog", "QMenu#tray", "QListView#heroPopup") 开头，
+# 且规则前不写 CSS 注释，以保证样式作用域契约检查稳定通过。
 _QSS = """
-QMainWindow#main, QDialog { background: %(BG)s; }
-QMainWindow#main QWidget, QDialog QWidget, QMenu#tray { font-family: %(FONTS)s; font-size: 13px; }
+QMainWindow#main, QDialog { background: %(BG)s; color: %(TEXT)s; }
+QMainWindow#main QWidget, QDialog QWidget, QMenu#tray { font-family: %(FONTS)s; font-size: 13px; color: %(TEXT)s; }
 QMainWindow#main QWidget#page, QMainWindow#main QScrollArea, QMainWindow#main QWidget#qt_scrollarea_viewport { background: transparent; }
 QMainWindow#main QLabel, QDialog QLabel, QMainWindow#main QCheckBox { color: %(TEXT)s; background: transparent; }
 QMainWindow#main QLabel[muted="true"] { color: %(MUTED)s; }
-QMainWindow#main QFrame#card { background: %(CARD)s; border: 1px solid %(LINE)s; border-radius: 10px; }
-QMainWindow#main QFrame#footer { background: #f7f9fc; border: 1px solid %(LINE)s; border-radius: 8px; }
-QMainWindow#main QFrame#notice { background: #fff7df; border: 1px solid #ecd08a; border-radius: 10px; }
+QMainWindow#main QLabel[field="true"] { color: #b2c0d6; font-weight: 600; }
+QMainWindow#main QLabel#versionPill {
+    color: %(ACCENT_BRIGHT)s; background: rgba(200, 170, 110, 0.14); border: 1px solid rgba(200, 170, 110, 0.42);
+    border-radius: 9px; padding: 1px 8px; font-size: 11px; font-weight: 600; }
+QMainWindow#main QLabel#rankTag {
+    color: %(ACCENT_BRIGHT)s; background: rgba(200, 170, 110, 0.12); border: 1px solid rgba(200, 170, 110, 0.34);
+    border-radius: 9px; padding: 1px 9px; font-size: 12px; }
+QMainWindow#main QLabel#offerAdvice {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d1a14, stop:0.45 #151d2b, stop:1 #101723);
+    border: 1px solid %(GOLD_DIM)s; border-radius: 9px; padding: 8px 12px; color: %(IVORY)s; }
+
+QMainWindow#main QFrame#card {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141d2c, stop:1 %(CARD)s);
+    border: 1px solid %(LINE)s; border-radius: 10px; }
+QMainWindow#main QFrame#statusCard {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10202e, stop:0.38 #121a26, stop:1 #0f1622);
+    border: 1px solid #22354d; border-radius: 10px; }
+QMainWindow#main QFrame#heroCard {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #162032, stop:1 %(CARD)s);
+    border: 1px solid #3c3425; border-radius: 10px; }
+QMainWindow#main QFrame#footer {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #131c2b, stop:1 #0e1521);
+    border: 1px solid #243248; border-radius: 8px; }
+QMainWindow#main QFrame#notice {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #231c10, stop:1 #191510);
+    border: 1px solid %(ACCENT)s; border-radius: 10px; }
+QMainWindow#main QFrame#offerCard {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141d2d, stop:1 #0f1622);
+    border: 1px solid #223047; border-radius: 10px; }
+QMainWindow#main QFrame#offerCard[verdict="best"] {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #122823, stop:1 #0e191b);
+    border: 1.5px solid %(GOOD)s; }
+QMainWindow#main QFrame#offerCard[verdict="ok"] {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #122036, stop:1 #0f1726);
+    border: 1px solid #457cc7; }
+QMainWindow#main QFrame#offerCard[verdict="reroll"] {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #26161b, stop:1 #15131c);
+    border: 1px solid #8a4242; }
 
 QMainWindow#main QPushButton, QDialog QPushButton {
-    background: %(CARD)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; border-radius: 6px; padding: 4px 14px; min-height: 18px; }
-QMainWindow#main QPushButton:hover, QDialog QPushButton:hover { background: #f4f7fd; border-color: %(ACCENT)s; color: %(ACCENT)s; }
-QMainWindow#main QPushButton:pressed, QDialog QPushButton:pressed { background: #e6eefb; }
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1b273b, stop:1 #141e2e);
+    color: %(TEXT)s; border: 1px solid %(FIELD)s; border-radius: 6px; padding: 4px 14px; min-height: 18px; }
+QMainWindow#main QPushButton:hover, QDialog QPushButton:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #23334c, stop:1 #1a263b);
+    border-color: %(ACCENT)s; color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QPushButton:pressed, QDialog QPushButton:pressed {
+    background: #101724; border-color: %(ACCENT_BRIGHT)s; }
 QMainWindow#main QPushButton:focus, QDialog QPushButton:focus { border-color: %(ACCENT)s; }
-QMainWindow#main QPushButton:disabled, QDialog QPushButton:disabled { background: #f3f4f7; color: #a3abb9; border-color: %(LINE)s; }
+QMainWindow#main QPushButton:disabled, QDialog QPushButton:disabled {
+    background: #111620; color: #5b677a; border-color: %(LINE)s; }
 QMainWindow#main QPushButton[primary="true"], QDialog QPushButton:default {
-    background: %(ACCENT)s; color: white; border-color: %(ACCENT)s; }
-QMainWindow#main QPushButton[primary="true"]:hover, QDialog QPushButton:default:hover { background: %(ACCENT_DARK)s; border-color: %(ACCENT_DARK)s; color: white; }
-QMainWindow#main QPushButton[primary="true"]:disabled { background: #a9c1ee; border-color: #a9c1ee; color: white; }
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #352b17, stop:1 #221c10);
+    color: %(ACCENT_BRIGHT)s; border-color: %(ACCENT)s; font-weight: 600; }
+QMainWindow#main QPushButton[primary="true"]:hover, QDialog QPushButton:default:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #493a1e, stop:1 #2e2514);
+    border-color: %(ACCENT_BRIGHT)s; color: #fff3c7; }
+QMainWindow#main QPushButton[primary="true"]:pressed, QDialog QPushButton:default:pressed {
+    background: #1e180d; border-color: %(ACCENT_DARK)s; }
+QMainWindow#main QPushButton[primary="true"]:disabled {
+    background: #232018; border-color: #4b402a; color: #7e7054; }
+QMainWindow#main QPushButton[ghost="true"] {
+    background: rgba(20, 29, 44, 0.72); color: #b2c0d6; border: 1px solid #26344a; }
+QMainWindow#main QPushButton[ghost="true"]:hover {
+    color: %(ACCENT_BRIGHT)s; border-color: %(ACCENT)s; background: rgba(200, 170, 110, 0.10); }
+QMainWindow#main QPushButton[chip="true"] {
+    background: rgba(200, 170, 110, 0.10); color: %(ACCENT_BRIGHT)s;
+    border: 1px solid rgba(200, 170, 110, 0.36); border-radius: 10px; padding: 2px 10px; min-height: 16px; }
+QMainWindow#main QPushButton[chip="true"]:hover {
+    background: rgba(200, 170, 110, 0.22); border-color: %(ACCENT_BRIGHT)s; }
 QDialog QPushButton { min-width: 64px; }
 
 QMainWindow#main QLineEdit, QMainWindow#main QComboBox, QDialog QLineEdit {
-    background: %(CARD)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; border-radius: 6px; padding: 3px 9px; min-height: 20px;
-    selection-background-color: %(ACCENT)s; selection-color: white; }
-QMainWindow#main QLineEdit:hover, QMainWindow#main QComboBox:hover { border-color: #9fb0cb; }
-QMainWindow#main QLineEdit:focus, QMainWindow#main QComboBox:focus, QMainWindow#main QComboBox:on, QDialog QLineEdit:focus { border-color: %(ACCENT)s; }
-QMainWindow#main QLineEdit:disabled, QMainWindow#main QComboBox:disabled { background: #f3f4f7; color: #a3abb9; }
+    background: %(INPUT_BG)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; border-radius: 6px; padding: 3px 9px; min-height: 20px;
+    selection-background-color: #36507a; selection-color: #ffffff; }
+QMainWindow#main QLineEdit:hover, QMainWindow#main QComboBox:hover { border-color: #465d80; background: #0f1623; }
+QMainWindow#main QLineEdit:focus, QMainWindow#main QComboBox:focus, QMainWindow#main QComboBox:on, QDialog QLineEdit:focus {
+    border-color: %(ACCENT)s; background: #0d131e; }
+QMainWindow#main QLineEdit:disabled, QMainWindow#main QComboBox:disabled { background: #10151f; color: #5b677a; }
 QMainWindow#main QKeySequenceEdit { background: transparent; border: none; }
 QMainWindow#main QComboBox { padding-right: 26px; combobox-popup: 0; }
 QMainWindow#main QComboBox::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 26px; border: none; }
 QMainWindow#main QComboBox::down-arrow { image: url("%(CHEVRON)s"); width: 12px; height: 12px; }
 QMainWindow#main QComboBox QAbstractItemView, QListView#heroPopup {
-    background: %(CARD)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; padding: 4px; outline: none;
+    background: #101724; color: %(TEXT)s; border: 1px solid %(GOLD_DIM)s; padding: 4px; outline: none;
     font-family: %(FONTS)s; font-size: 13px; }
-QMainWindow#main QComboBox QAbstractItemView::item, QListView#heroPopup::item { min-height: 26px; padding: 0 8px; border-radius: 4px; color: %(TEXT)s; }
-QMainWindow#main QComboBox QAbstractItemView::item:hover, QListView#heroPopup::item:hover { background: #eef3fc; }
-QMainWindow#main QComboBox QAbstractItemView::item:selected, QListView#heroPopup::item:selected { background: #e1ebfb; color: %(ACCENT_DARK)s; }
+QMainWindow#main QComboBox QAbstractItemView::item, QListView#heroPopup::item {
+    min-height: 26px; padding: 0 8px; border-radius: 4px; color: %(TEXT)s; }
+QMainWindow#main QComboBox QAbstractItemView::item:hover, QListView#heroPopup::item:hover {
+    background: rgba(200, 170, 110, 0.14); color: %(IVORY)s; }
+QMainWindow#main QComboBox QAbstractItemView::item:selected, QListView#heroPopup::item:selected {
+    background: rgba(200, 170, 110, 0.24); color: %(ACCENT_BRIGHT)s; }
 
 QMainWindow#main QCheckBox { spacing: 8px; }
-QMainWindow#main QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #b4bfd0; border-radius: 4px; background: %(CARD)s; }
-QMainWindow#main QCheckBox::indicator:hover { border-color: %(ACCENT)s; }
-QMainWindow#main QCheckBox::indicator:checked { background: %(ACCENT)s; border-color: %(ACCENT)s; image: url("%(CHECK)s"); }
-QMainWindow#main QCheckBox::indicator:checked:hover { background: %(ACCENT_DARK)s; }
-QMainWindow#main QCheckBox::indicator:disabled { background: #e9ecf1; border-color: %(LINE)s; }
+QMainWindow#main QCheckBox:hover { color: %(IVORY)s; }
+QMainWindow#main QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #364863; border-radius: 4px; background: %(INPUT_BG)s; }
+QMainWindow#main QCheckBox::indicator:hover { border-color: %(ACCENT)s; background: #111926; }
+QMainWindow#main QCheckBox::indicator:checked {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #dfc07c, stop:1 #b3914f);
+    border-color: %(ACCENT)s; image: url("%(CHECK)s"); }
+QMainWindow#main QCheckBox::indicator:checked:hover { border-color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QCheckBox::indicator:disabled { background: #121822; border-color: %(LINE)s; }
 
-QMainWindow#main QTabWidget::pane { border: 1px solid %(LINE)s; border-radius: 10px; background: %(CARD)s; top: 6px; margin-bottom: 6px; }
+QMainWindow#main QTabWidget::pane {
+    border: 1px solid %(LINE)s; border-radius: 10px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 %(CARD)s, stop:1 #0d131d);
+    top: 6px; margin-bottom: 6px; }
 QMainWindow#main QTabWidget::tab-bar { left: 2px; }
 QMainWindow#main QTabBar { background: transparent; qproperty-drawBase: 0; }
-QMainWindow#main QTabBar::tab { background: transparent; color: %(MUTED)s; border: none; border-radius: 6px; padding: 6px 16px; margin-right: 4px; min-height: 18px; }
-QMainWindow#main QTabBar::tab:hover { background: #e7ecf5; color: %(TEXT)s; }
-QMainWindow#main QTabBar::tab:selected { background: %(ACCENT)s; color: white; }
-QMainWindow#main QTabBar::tab:focus { border: 1px solid %(ACCENT_DARK)s; }
+QMainWindow#main QTabBar::tab {
+    background: transparent; color: %(MUTED)s; border: none; border-radius: 6px;
+    padding: 6px 16px; margin-right: 4px; min-height: 18px; font-weight: 600; }
+QMainWindow#main QTabBar::tab:hover { background: rgba(255, 255, 255, 0.05); color: %(TEXT)s; }
+QMainWindow#main QTabBar::tab:selected {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #352b17, stop:1 #241d10);
+    color: %(ACCENT_BRIGHT)s; border: 1px solid %(ACCENT)s; }
+QMainWindow#main QTabBar::tab:focus { border: 1px solid %(ACCENT_BRIGHT)s; }
 
-QMainWindow#main QProgressBar { background: #e8ecf3; border: none; border-radius: 9px; color: %(TEXT)s; text-align: center; font-size: 12px; }
-QMainWindow#main QProgressBar::chunk { background: #a8c4f5; border-radius: 9px; }
+QMainWindow#main QProgressBar {
+    background: #0a0f18; border: 1px solid #24334a; border-radius: 8px;
+    color: %(IVORY)s; text-align: center; font-size: 12px; }
+QMainWindow#main QProgressBar::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ac8b9, stop:0.6 #5fd38d, stop:1 #e7c35a);
+    border-radius: 7px; }
 
-QMainWindow#main QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QMainWindow#main QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QMainWindow#main QScrollBar::handle { background: #c6cedb; border-radius: 3px; }
-QMainWindow#main QScrollBar::handle:vertical { min-height: 28px; }
-QMainWindow#main QScrollBar::handle:horizontal { min-width: 28px; }
-QMainWindow#main QScrollBar::handle:hover { background: #a5b0c2; }
-QMainWindow#main QScrollBar::add-line, QMainWindow#main QScrollBar::sub-line { width: 0; height: 0; }
-QMainWindow#main QScrollBar::add-page, QMainWindow#main QScrollBar::sub-page { background: transparent; }
+QMainWindow#main QScrollBar:vertical, QListView#heroPopup QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QMainWindow#main QScrollBar:horizontal, QListView#heroPopup QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QMainWindow#main QScrollBar::handle, QListView#heroPopup QScrollBar::handle { background: #27364d; border-radius: 3px; }
+QMainWindow#main QScrollBar::handle:vertical, QListView#heroPopup QScrollBar::handle:vertical { min-height: 28px; }
+QMainWindow#main QScrollBar::handle:horizontal, QListView#heroPopup QScrollBar::handle:horizontal { min-width: 28px; }
+QMainWindow#main QScrollBar::handle:hover, QListView#heroPopup QScrollBar::handle:hover { background: %(ACCENT)s; }
+QMainWindow#main QScrollBar::add-line, QMainWindow#main QScrollBar::sub-line,
+QListView#heroPopup QScrollBar::add-line, QListView#heroPopup QScrollBar::sub-line { width: 0; height: 0; }
+QMainWindow#main QScrollBar::add-page, QMainWindow#main QScrollBar::sub-page,
+QListView#heroPopup QScrollBar::add-page, QListView#heroPopup QScrollBar::sub-page { background: transparent; }
 
 QMainWindow#main QAbstractScrollArea::corner { background: transparent; }
 
-QMenu#tray { background: %(CARD)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; padding: 5px; }
+QMainWindow#main QToolTip, QDialog QToolTip, QMenu#tray QToolTip, QListView#heroPopup QToolTip {
+    background: #121a28; color: %(IVORY)s; border: 1px solid %(GOLD_DIM)s;
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; }
+
+QMenu#tray { background: #0f1623; color: %(TEXT)s; border: 1px solid %(GOLD_DIM)s; padding: 5px; }
 QMenu#tray::item { padding: 7px 26px 7px 30px; border-radius: 4px; }
-QMenu#tray::item:selected { background: #e1ebfb; color: %(ACCENT_DARK)s; }
+QMenu#tray::item:selected { background: rgba(200, 170, 110, 0.20); color: %(ACCENT_BRIGHT)s; }
 QMenu#tray::separator { height: 1px; background: %(LINE)s; margin: 5px 8px; }
-QMenu#tray::indicator { width: 14px; height: 14px; left: 9px; border: 1px solid #b4bfd0; border-radius: 3px; background: %(CARD)s; }
-QMenu#tray::indicator:checked { background: %(ACCENT)s; border-color: %(ACCENT)s; image: url("%(CHECK)s"); }
+QMenu#tray::indicator { width: 14px; height: 14px; left: 9px; border: 1px solid #364863; border-radius: 3px; background: %(INPUT_BG)s; }
+QMenu#tray::indicator:checked {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #dfc07c, stop:1 #b3914f);
+    border-color: %(ACCENT)s; image: url("%(CHECK)s"); }
 """
 
 
@@ -116,11 +227,26 @@ def stylesheet() -> str:
 
 
 def palette() -> QPalette:
-    """样式表没管到的地方（链接、选中文字、占位字）也用同一套颜色，不跟系统的强调色走。"""
+    """样式表没管到的地方（链接、选中文字、占位字、原生对话框底色）也用同一套暗金深色。"""
     p = QStyleFactory.create("Fusion").standardPalette()
-    for role, color in ((QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Text, TEXT), (QPalette.ButtonText, TEXT),
-                        (QPalette.Highlight, ACCENT), (QPalette.HighlightedText, "#ffffff"), (QPalette.Accent, ACCENT),
-                        (QPalette.Link, ACCENT), (QPalette.LinkVisited, ACCENT), (QPalette.PlaceholderText, "#98a2b3")):
+    for role, color in (
+        (QPalette.Window, BG),
+        (QPalette.WindowText, TEXT),
+        (QPalette.Base, INPUT_BG),
+        (QPalette.AlternateBase, CARD),
+        (QPalette.ToolTipBase, "#121a28"),
+        (QPalette.ToolTipText, IVORY),
+        (QPalette.Text, TEXT),
+        (QPalette.Button, ELEVATED),
+        (QPalette.ButtonText, TEXT),
+        (QPalette.BrightText, IVORY),
+        (QPalette.Highlight, ACCENT),
+        (QPalette.HighlightedText, "#0a0f18"),
+        (QPalette.Accent, ACCENT),
+        (QPalette.Link, LINK_BLUE),
+        (QPalette.LinkVisited, ACCENT),
+        (QPalette.PlaceholderText, "#78879e"),
+    ):
         p.setColor(role, QColor(color))
     return p
 
@@ -142,8 +268,8 @@ class _Zh(QTranslator):
 
 def apply(app: QApplication) -> None:
     """启动时调一次，在建任何窗口之前。"""
-    # 颜色按浅色配的：不跟随 Windows 深色模式，否则白字压在浅色卡片上看不见
-    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    # 海克斯暗金深色主题：固定深色配色方案，使系统标题栏与原生弹窗保持一致
+    app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     app.setStyle(QStyleFactory.create("Fusion"))
     app.setPalette(palette())
     app.setStyleSheet(stylesheet())
@@ -153,7 +279,7 @@ def apply(app: QApplication) -> None:
 
 
 def mark(widget: QWidget, **props) -> QWidget:
-    """设样式表用的属性（primary、muted），返回控件本身。"""
+    """设样式表用的属性（primary、muted、ghost、chip、field），返回控件本身。"""
     for name, value in props.items():
         widget.setProperty(name, value)
     return widget

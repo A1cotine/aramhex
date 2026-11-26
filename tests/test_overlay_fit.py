@@ -80,9 +80,12 @@ def test_badges_repaint_only_when_content_or_place_changes(layer, monkeypatch):
             "offer": {"boxes": [(500, 400, 700, 440)], "at": 1.0},
             "settings": {"show_winrate": True, "badge_position": "top"}}
     import copy
-    for _ in range(8):  # 250 毫秒一次的刷新，内容一样（每次都是新拷贝）
+    lay.update_from(copy.deepcopy(snap), game, 1)
+    first_card = lay._painted[1][0]
+    for _ in range(7):  # 250 毫秒一次的刷新，内容一样（每次都是新拷贝）
         lay.update_from(copy.deepcopy(snap), game, 1)
     assert len(painted) == 1
+    assert lay._painted[1][0] is first_card
     changed = copy.deepcopy(snap)
     changed["evaluation"]["advice"] = "b"
     lay.update_from(changed, game, 1)

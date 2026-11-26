@@ -15,39 +15,61 @@ import webbrowser
 from html import escape
 from importlib import resources
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
+from PySide6.QtCore import QModelIndex, QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout,
                                QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QScrollArea,
-                               QPushButton, QSizePolicy, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget)
+                               QPushButton, QSizePolicy, QSystemTrayIcon, QTabWidget, QToolTip, QVBoxLayout, QWidget)
 
 from .. import DATA_HOMEPAGE, HOMEPAGE, __version__, cloud, cloudsettings, i18n, logupload, official, patch, rank, recommend, update
 from ..config import is_portable
 from ..vision import window as win
 from ..data.public import BANDS, norm_band
-from . import autostart, theme
+from . import autostart, buildview, theme
 from .badgepos import POSITIONS as BADGE_POSITIONS, BadgePosPreview
-from . import buildview
 from .data_status import data_status_html
 from .herosearch import hero_completer
 
 RARITY_CN = {"silver": "白银", "gold": "黄金", "prismatic": "棱彩"}
+RARITY_COLOR = {"silver": "#b9c4d6", "gold": "#f0d68a", "prismatic": "#c89bff"}
+GRADE_HEX = {"S": "#f0d68a", "A": "#5fd38d", "B": "#62a8ff", "C": "#b8c4d6", "D": "#ff7a6b"}
 # 云控强制设置时提示用的名字
 SETTING_NAMES = {"idle_ocr_guard": "空闲时减少识别开销", "overlay_on_demand": "对局中按需显示浮窗按钮", "show_winrate": "显示胜率数字", "overlay": "显示游戏内浮窗", "overlay_corner": "浮窗位置",
                  "badge_position": "三选一标签", "speed": "识别频率",
                  "check_data_updates": "自动获取最新海克斯数据", "game_lang": "游戏语言", "data_band": "参考分数段"}
-VERDICT_CN = {"best": ("首选", "#2e9d5b"), "ok": ("可选", "#3b7dd8"), "reroll": ("可考虑刷新", "#d0533f"),
-              "unknown": ("未知", "#888"), "nodata": ("无数据", "#888")}
+VERDICT_CN = {"best": ("首选", "#5fd38d"), "ok": ("可选", "#62a8ff"), "reroll": ("可考虑刷新", "#ff7a6b"),
+              "unknown": ("未知", "#8b98ae"), "nodata": ("无数据", "#8b98ae")}
 PHASE_CN = {None: "未检测到英雄联盟", "client": "客户端（选英雄界面会自动识别英雄）", "ingame": "对局中"}
+PHASE_DOT = {None: "#6d7b91", "client": "#62a8ff", "ingame": "#5fd38d"}
 VISION_CN = {"idle": "待机", "paused": "游戏不在前台，暂停", "scanning": "扫描中"}
-SAVED_TEXT = "<span style='color:#2e9d5b'>已保存</span>"
+SAVED_TEXT = "<span style='color:#5fd38d'>已保存</span>"
+
+
+_ICON_BYTES: bytes | None = None
+_ICON_CACHE: tuple[object, QIcon] | None = None
+
+
+def _reset_icon_cache(*_) -> None:
+    global _ICON_CACHE
+    _ICON_CACHE = None
 
 
 def app_icon() -> QIcon:
-    data = resources.files("lolhex.ui").joinpath("icon.png").read_bytes()
+    global _ICON_BYTES, _ICON_CACHE
+    if _ICON_BYTES is None:
+        _ICON_BYTES = resources.files("lolhex.ui").joinpath("icon.png").read_bytes()
+    app = QApplication.instance()
+    if app is None:
+        return QIcon()
+    if _ICON_CACHE is not None and _ICON_CACHE[0] is app:
+        return _ICON_CACHE[1]
     pm = QPixmap()
-    pm.loadFromData(data)
-    return QIcon(pm)
+    pm.loadFromData(_ICON_BYTES)
+    icon = QIcon(pm)
+    if _ICON_CACHE is None or _ICON_CACHE[0] is not app:
+        app.destroyed.connect(_reset_icon_cache)
+    _ICON_CACHE = (app, icon)
+    return icon
 
 
 def _pct(x) -> str:
@@ -59,6 +81,25 @@ def _set_checked_quietly(widget, on: bool) -> None:
     old = widget.blockSignals(True)
     widget.setChecked(on)
     widget.blockSignals(old)
+
+
+def _enqueue_deferred_toast(target, text: str) -> None:
+    """推迟到游戏外的托盘提示队列：多条不互相覆盖，同时保持 _deferred_toast 字符串视图兼容既有检查。"""
+    if not text:
+        return
+    queue = getattr(target, "_deferred_toasts", None)
+    if not isinstance(queue, list):
+        prev = getattr(target, "_deferred_toast", None)
+        if isinstance(prev, list):
+            queue = [t for t in prev if t]
+        elif prev:
+            queue = [prev]
+        else:
+            queue = []
+        target._deferred_toasts = queue
+    if text not in queue:
+        queue.append(text)
+    target._deferred_toast = "\n".join(queue)
 
 
 def _progress_bar() -> QProgressBar:
@@ -97,9 +138,27 @@ def _page() -> QWidget:
 
 def _card_layout(card: QFrame) -> QVBoxLayout:
     lay = QVBoxLayout(card)
-    lay.setContentsMargins(14, 12, 14, 12)
-    lay.setSpacing(8)
+    lay.setContentsMargins(14, 10, 14, 10)
+    lay.setSpacing(6)
     return lay
+
+
+def _set_card_verdict(frame, verdict: str) -> None:
+    """按推荐语义切换卡片样式属性；兼容测试里传入的轻量占位控件。"""
+    if frame is None or not hasattr(frame, "setProperty"):
+        return
+    if frame.property("verdict") != verdict:
+        frame.setProperty("verdict", verdict)
+        st = frame.style() if hasattr(frame, "style") else None
+        if st is not None:
+            st.unpolish(frame)
+            st.polish(frame)
+
+
+def _set_widget_html(widget, html: str) -> None:
+    """仅在文本实际变化时写入，避免重复富文本排版；兼容测试里传入的轻量占位控件。"""
+    if widget.text() != html:
+        widget.setText(html)
 
 
 def hard_exit_later(seconds: float = 5.0, reason: str = "退出超时，强制结束以便更新") -> None:
@@ -222,12 +281,16 @@ BAND_CHOICES = [("", "全体")] + [(c, BANDS[c]) for c in BANDS]
 
 
 def about_html() -> str:
-    links = [f"<a href='{cloud.site()}'>官网</a>"] if official.available() else []
-    links += [f"<a href='{HOMEPAGE}'>GitHub</a>", f"<a href='{DATA_HOMEPAGE}'>统计数据</a>"]
+    a = "style='color:#72b8ff;text-decoration:none'"
+    links = [f"<a href='{cloud.site()}' {a}>官网</a>"] if official.available() else []
+    links += [f"<a href='{HOMEPAGE}' {a}>GitHub</a>", f"<a href='{DATA_HOMEPAGE}' {a}>统计数据</a>"]
     for c in cloud.community():  # 云控：QQ 群、B 站、赞助……
         label = escape(c["name"] + (" " + c["text"] if c.get("text") else ""))
-        links.append(f"<a href='{escape(c['url'])}'>{label}</a>" if c.get("url") else label)
-    return (f"<b>AramHex 海克斯大乱斗助手</b> {__version__}{'（便携版）' if is_portable() else ''}<br>" + " · ".join(links))
+        links.append(f"<a href='{escape(c['url'])}' {a}>{label}</a>" if c.get("url") else label)
+    return (f"<b style='color:#f3ebd8'>AramHex 海克斯大乱斗助手</b> "
+            f"<span style='color:#c8aa6e'>{escape(str(__version__))}</span>"
+            f"{'（便携版）' if is_portable() else ''}<br>"
+            + " <span style='color:#44546d'>·</span> ".join(links))
 
 
 class MainWindow(QMainWindow):
@@ -248,22 +311,29 @@ class MainWindow(QMainWindow):
 
         root = _page()
         lay = QVBoxLayout(root)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(10)
 
         # 顶部状态
         head = QHBoxLayout()
+        head.setSpacing(10)
         logo = self._logo = QLabel()
         logo.setPixmap(app_icon().pixmap(40, 40))
-        title = QLabel("<b style='font-size:17px'>海克斯大乱斗助手</b> "
-                       f"<span style='font-size:13px;color:#555'>{__version__}</span>")
+        title = QLabel("<span style='font-size:17px;font-weight:700;color:#f3ebd8'>海克斯大乱斗助手</span>")
+        version_pill = QLabel(f"v{__version__}")
+        version_pill.setObjectName("versionPill")
+        version_pill.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         head.addWidget(logo)
-        head.addWidget(title, 1)
-        self.btn_comm = QPushButton()  # 云控里标了 primary 的社区入口（比如 QQ 群），没有就不显示
+        head.addWidget(title)
+        head.addWidget(version_pill, 0, Qt.AlignVCenter)
+        head.addStretch(1)
+        self.btn_comm = theme.mark(QPushButton(), ghost=True)  # 云控里标了 primary 的社区入口（比如 QQ 群），没有就不显示
+        self.btn_comm.setCursor(Qt.PointingHandCursor)
         self.btn_comm.clicked.connect(self._open_primary)
         self.btn_comm.hide()
         head.addWidget(self.btn_comm)
-        self.btn_dash = QPushButton("帮助")
+        self.btn_dash = theme.mark(QPushButton("帮助"), ghost=True)
+        self.btn_dash.setCursor(Qt.PointingHandCursor)
         self.btn_dash.clicked.connect(lambda: webbrowser.open(cloud.help_page()))
         head.addWidget(self.btn_dash)
         self._show_primary()
@@ -277,6 +347,7 @@ class MainWindow(QMainWindow):
         self.update_text = QLabel()
         self.update_text.setWordWrap(True)
         self.btn_update = theme.mark(QPushButton("立即更新"), primary=True)
+        self.btn_update.setCursor(Qt.PointingHandCursor)
         self.btn_update.clicked.connect(self._start_update)
         ub.addWidget(self.update_text, 1)
         ub.addWidget(self.btn_update)
@@ -294,6 +365,7 @@ class MainWindow(QMainWindow):
         self._deferred_cloud: dict | None = None
         self._popup_open = False  # 有提醒类弹窗开着（不叠第二个）
         self._deferred_toast: str | None = None
+        self._deferred_toasts: list[str] = []
         self._shown_note = None
         self._asked_offers: set = set()
         self._notify_timer = QTimer(self)
@@ -303,7 +375,7 @@ class MainWindow(QMainWindow):
         self.status = QLabel()
         self.status.setWordWrap(False)  # 内容自带 <br> 换行；自动换行会让高度算不准被压扁
         self.status.setTextFormat(Qt.RichText)
-        sc = _card()
+        sc = _card("statusCard")
         scl = _card_layout(sc)
         scl.addWidget(self.status)
         self.data_progress = _progress_bar()  # 下载统计数据时显示
@@ -311,7 +383,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(sc)
 
         # 英雄
-        hc = _card()
+        hc = _card("heroCard")
         hl = _card_layout(hc)
         self.hero_label = QLabel()
         self.hero_label.setTextFormat(Qt.RichText)
@@ -322,18 +394,22 @@ class MainWindow(QMainWindow):
         self.cs_label.hide()
         hl.addWidget(self.cs_label)
         self.cands = QHBoxLayout()
+        self.cands.setSpacing(6)
         hl.addLayout(self.cands)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索英雄")
         self.search.returnPressed.connect(self._search_pick)
-        btn_clear = QPushButton("清除")
-        btn_clear.clicked.connect(lambda: self.engine.set_hero(None))
+        self.search.textChanged.connect(lambda txt: self.search_feedback.hide() if not txt.strip() else None)
+        btn_clear = theme.mark(QPushButton("清除"), ghost=True)
+        btn_clear.setCursor(Qt.PointingHandCursor)
+        btn_clear.clicked.connect(self._clear_hero)
         row.addWidget(self.search, 1)
         row.addWidget(btn_clear)
         # 分段和搜索放一行：设置页要在默认窗口里一屏放下
         row.addSpacing(8)
-        row.addWidget(QLabel("分段"))
+        row.addWidget(theme.mark(QLabel("分段"), field=True))
         self.band_box = QComboBox()
         for code, label in BAND_CHOICES:
             self.band_box.addItem(label, code)
@@ -341,7 +417,14 @@ class MainWindow(QMainWindow):
         self.band_box.currentIndexChanged.connect(lambda i: self.engine.set_band(self.band_box.itemData(i) or None))
         row.addWidget(self.band_box)
         hl.addLayout(row)
-        self.my_rank_label = theme.mark(QLabel(), muted=True)
+        self.search_feedback = QLabel("未找到英雄，请输入英雄名或从候选项选择")
+        self.search_feedback.setWordWrap(True)
+        self.search_feedback.setStyleSheet("color:#f0d68a;font-size:12px")
+        self.search_feedback.hide()
+        hl.addWidget(self.search_feedback)
+        self.my_rank_label = QLabel()
+        self.my_rank_label.setObjectName("rankTag")
+        self.my_rank_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.my_rank_label.hide()  # 查过分才有这一行
         hl.addWidget(self.my_rank_label)
         lay.addWidget(hc)
@@ -352,7 +435,9 @@ class MainWindow(QMainWindow):
         self.tab_hero.setTextFormat(Qt.RichText)
         self.tab_hero.setWordWrap(True)
         self.tab_hero.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.tab_hero.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.tab_hero.setOpenExternalLinks(False)
+        self.tab_hero.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
+        self.tab_hero.linkHovered.connect(self._show_icon_tip)
         w1 = _page()
         l1 = QVBoxLayout(w1)
         l1.setContentsMargins(14, 12, 14, 12)
@@ -369,35 +454,50 @@ class MainWindow(QMainWindow):
         l2 = QVBoxLayout(w2)
         l2.setContentsMargins(14, 12, 14, 12)
         l2.setSpacing(10)
-        self.offer_advice = QLabel("未在选海克斯")
+        self.offer_advice = QLabel("<span style='color:#9aa8be'>未在选海克斯</span>")
+        self.offer_advice.setTextFormat(Qt.RichText)
+        self.offer_advice.setObjectName("offerAdvice")
         self.offer_advice.setWordWrap(True)
         l2.addWidget(self.offer_advice)
         grid = QGridLayout()
+        grid.setSpacing(8)
+        self.offer_grid = grid
         self.offer_cards, self.offer_frames = [], []
         for i in range(4):  # 第 4 格只在四选一时显示
             lab = QLabel()
             lab.setTextFormat(Qt.RichText)
             lab.setWordWrap(True)
             lab.setAlignment(Qt.AlignTop)
-            lab.setMinimumWidth(170)
-            fr = _card()
-            _card_layout(fr).addWidget(lab)
+            fr = _card("offerCard")
+            fl = QVBoxLayout(fr)
+            fl.setContentsMargins(10, 10, 10, 10)
+            fl.addWidget(lab)
             grid.addWidget(fr, 0, i)
-            fr.setVisible(i < 3)
+            vis = i < 3
+            fr.setVisible(vis)
+            grid.setColumnStretch(i, 1 if vis else 0)
             self.offer_cards.append(lab)
             self.offer_frames.append(fr)
         l2.addLayout(grid)
         btns = QHBoxLayout()
-        b1 = QPushButton("重新识别")
+        btns.setSpacing(8)
+        b1 = theme.mark(QPushButton("重新识别"), primary=True)
+        b1.setCursor(Qt.PointingHandCursor)
         b1.clicked.connect(self.engine.rescan)
         b2 = QPushButton("重新校准卡片位置")
+        b2.setCursor(Qt.PointingHandCursor)
         b2.clicked.connect(self._recalibrate)
         btns.addWidget(b1)
         btns.addWidget(b2)
         btns.addStretch(1)
         l2.addLayout(btns)
         l2.addStretch(1)
-        self.tabs.addTab(w2, "海克斯选择")
+        w2_scroll = QScrollArea()
+        w2_scroll.setWidget(w2)
+        w2_scroll.setWidgetResizable(True)
+        w2_scroll.setFrameShape(QFrame.NoFrame)
+        w2_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.tabs.addTab(w2_scroll, "海克斯选择")
 
         self.tabs.addTab(self._settings_tab(), "设置")
         lay.addWidget(self.tabs, 1)
@@ -422,8 +522,8 @@ class MainWindow(QMainWindow):
         s = self.engine.settings
         w = _page()
         outer = QVBoxLayout(w)
-        outer.setContentsMargins(14, 12, 14, 12)
-        outer.setSpacing(10)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(8)
         g = QGridLayout()
         g.setVerticalSpacing(7)
         g.setHorizontalSpacing(10)
@@ -431,7 +531,7 @@ class MainWindow(QMainWindow):
         outer.addLayout(g)
 
         def label(text: str) -> QLabel:
-            lab = QLabel(text)
+            lab = theme.mark(QLabel(text), field=True)
             lab.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             return lab
 
@@ -465,7 +565,8 @@ class MainWindow(QMainWindow):
                                    "只在游戏或选英雄在前台时启用。建议避开 F 键和游戏、聊天、录屏软件已用的键位。")
         hotkey_row = QHBoxLayout()
         hotkey_row.addWidget(self.set_hotkey, 1)
-        clear_hotkey = QPushButton("清空")
+        clear_hotkey = theme.mark(QPushButton("清空"), ghost=True)
+        clear_hotkey.setCursor(Qt.PointingHandCursor)
         clear_hotkey.setToolTip("不绑定快捷键（默认）；仍可点击浮窗查看详情。")
         clear_hotkey.clicked.connect(self.set_hotkey.clear)
         hotkey_row.addWidget(clear_hotkey)
@@ -491,10 +592,13 @@ class MainWindow(QMainWindow):
         self.set_badge.currentIndexChanged.connect(
             lambda i: self.badge_preview.set_position(self.set_badge.itemData(i)))
         self.set_auto = QCheckBox("开机自动启动")
+        self.set_auto.setCursor(Qt.PointingHandCursor)
         self.set_auto.setChecked(autostart.is_enabled())
         self.set_data = QCheckBox("自动获取最新海克斯数据（建议开启）")
+        self.set_data.setCursor(Qt.PointingHandCursor)
         self.set_data.setChecked(s.check_data_updates)
         self.set_usage = QCheckBox("帮助改善软件（匿名）")
+        self.set_usage.setCursor(Qt.PointingHandCursor)
         self.set_usage.setChecked(s.send_usage)
         self.set_usage.setToolTip("开着时：联网时带一个随机编号（和账号、硬件无关），用来统计有多少人在用；\n"
                                   "排查问题时开发者可能请这台电脑上传运行日志，上传前去掉游戏账号名和电脑用户名。\n"
@@ -530,7 +634,8 @@ class MainWindow(QMainWindow):
         self.rank_input = QLineEdit(s.riot_id)
         self.rank_input.setPlaceholderText("名字#编号")
         self.rank_input.returnPressed.connect(self._query_rank)
-        self.btn_rank = QPushButton("查询")
+        self.btn_rank = theme.mark(QPushButton("查询"), primary=True)
+        self.btn_rank.setCursor(Qt.PointingHandCursor)
         self.btn_rank.setMinimumWidth(90)
         self.btn_rank.clicked.connect(self._query_rank)
         rrow.addWidget(self.rank_input, 1)
@@ -562,7 +667,8 @@ class MainWindow(QMainWindow):
         theme.mark(self.about_data, muted=True)
         self.about_data.setWordWrap(True)
         cv.addWidget(self.about_data)
-        self.btn_check = QPushButton("检查更新")
+        self.btn_check = theme.mark(QPushButton("检查更新"), primary=True)
+        self.btn_check.setCursor(Qt.PointingHandCursor)
         self.btn_check.setMinimumWidth(120)
         self.btn_check.setMinimumHeight(32)
         self.btn_check.clicked.connect(lambda: self.check_update(manual=True))
@@ -602,11 +708,12 @@ class MainWindow(QMainWindow):
 
     def _show_rank(self, res: dict):
         text = rank.describe(res)
-        self.rank_result.setText(text or "<span style='color:#777'>填自己的「名字#编号」，查区内排名，自动选对应分段</span>")
+        self.rank_result.setText(text or "<span style='color:#9aa8be'>填自己的「名字#编号」，查区内排名，自动选对应分段</span>")
         r = (res or {}).get("results") or []
         if hasattr(self, "my_rank_label"):
-            self.my_rank_label.setText(f"你：{r[0]['band_name']}（前 {rank.top_pct(r[0]['top'])}）" if r else "")
-            self.my_rank_label.setVisible(bool(r))
+            label = f"你：{r[0]['band_name']}（前 {rank.top_pct(r[0]['top'])}）" if r else ""
+            self.my_rank_label.setText(label)
+            self.my_rank_label.setVisible(bool(label))
 
     def _retire_when_done(self, attr: str, worker) -> None:
         """查询/更新线程跑完就删掉：父对象是主窗口，不删的话每查一次留一个 QThread（助手常驻托盘好几天）。"""
@@ -635,7 +742,10 @@ class MainWindow(QMainWindow):
         s = self.engine.settings
         old = (s.my_rank or {}).get("results") or []
         old_band = norm_band(old[0]["band"]) if old else ""
+        rid = rank.normalize(rid)
         s.riot_id, s.my_rank = rid, {**res, "queried_at": time.time()}
+        if hasattr(self, "rank_input") and self.rank_input.text().strip() != rid:
+            self.rank_input.setText(rid)
         pending = getattr(self, "_recheck_pending", None)
         if silent and pending:  # 查分库更新后的自动重查成功了：这个日期不再查
             s.extra["rank_rechecked"] = pending
@@ -658,7 +768,7 @@ class MainWindow(QMainWindow):
         if silent:
             logging.getLogger(__name__).info("自动查分失败：%s", msg)
             return
-        self.rank_result.setText(f"<span style='color:#d0533f'>{escape(msg)}</span>")
+        self.rank_result.setText(f"<span style='color:#ff7a6b'>{escape(msg)}</span>")
 
     def refresh_rank_if_stale(self):
         """启动时：上次查分超过 7 天就悄悄再查一次（不改你选的分段）。"""
@@ -710,6 +820,9 @@ class MainWindow(QMainWindow):
         """有弹窗开着（提醒类，或设置已保存、检查更新这类别的对话框）：不再叠一个。"""
         return self._popup_open or QApplication.activeModalWidget() is not None
 
+    def _enqueue_toast(self, text: str) -> None:
+        _enqueue_deferred_toast(self, text)
+
     def _toast(self, text: str) -> None:
         tray = getattr(self, "tray", None)
         if tray:
@@ -722,10 +835,35 @@ class MainWindow(QMainWindow):
             return
         if self._deferred_cloud is not None and not self._busy():
             cfg, self._deferred_cloud = self._deferred_cloud, None
-            self._apply_cloud(cfg)
-        if self._deferred_toast:
-            text, self._deferred_toast = self._deferred_toast, None
-            self._toast(text)
+            if hasattr(self, "_cloud_popups"):
+                if hasattr(self, "recheck_rank_if_newer"):
+                    try:
+                        self.recheck_rank_if_newer(cfg)
+                    except Exception:
+                        logging.getLogger(__name__).exception("自动重查出错")
+                self._popup_open = True
+                try:
+                    self._cloud_popups(cfg)
+                finally:
+                    self._popup_open = False
+            else:
+                self._apply_cloud(cfg)
+        raw_q = getattr(self, "_deferred_toasts", None)
+        raw_s = getattr(self, "_deferred_toast", None)
+        if raw_q or raw_s:
+            if isinstance(raw_q, list) and raw_q:
+                texts = list(raw_q)
+            elif isinstance(raw_s, list):
+                texts = [t for t in raw_s if t]
+            elif raw_s:
+                texts = [raw_s]
+            else:
+                texts = []
+            if hasattr(self, "_deferred_toasts"):
+                self._deferred_toasts = []
+            self._deferred_toast = None
+            for text in texts:
+                self._toast(text)
         dd = self.engine.snapshot().get("data") or {}
         note = dd.get("data_note")
         if note and note.get("id") != self._shown_note:
@@ -766,6 +904,8 @@ class MainWindow(QMainWindow):
                 self.engine.set_band(s.data_band or None, by_user=False)
             if "game_lang" in changed:
                 self.engine.set_game_lang(s.game_lang)
+            if "smoothing_games" in changed and hasattr(self.engine, "_reevaluate"):
+                self.engine._reevaluate()
             if "check_data_updates" in changed and hasattr(self.engine.store, "check_updates"):
                 self.engine.store.check_updates = s.check_data_updates
             if "overlay_bg" in changed and hasattr(self, "overlay"):
@@ -782,7 +922,7 @@ class MainWindow(QMainWindow):
                 s.save()
                 if self._busy():  # 1.1.8：对局中、选英雄时先攒着，回到游戏外再提示（1.1.7 会在对局里弹）
                     logging.getLogger(__name__).info("对局中或选英雄中，云控设置提示推迟到打完")
-                    self._deferred_toast = reason
+                    _enqueue_deferred_toast(self, reason)
                 else:
                     self._toast(reason)
 
@@ -875,7 +1015,10 @@ class MainWindow(QMainWindow):
                 if self._update_info:
                     self._start_update()
                 else:
-                    self._offer_manual("", update.pan_links())
+                    # 直接使用已拉取的云控配置里的网盘地址，避免在 UI 主线程里同步联网阻塞
+                    raw = (cfg or {}).get("downloads") or (cloud.get() or {}).get("downloads")
+                    links = {k: str(raw[k]) for k in ("setup", "portable") if isinstance(raw, dict) and raw.get(k)}
+                    self._offer_manual("", links)
 
     def _hotkey_edited(self, seq) -> None:
         """录完一个组合键（或点了清空）马上生效。不能用的键（单按、被占用）不改原来的设置，下面一行说明原因。"""
@@ -885,12 +1028,12 @@ class MainWindow(QMainWindow):
         try:
             parse_shortcut(text)
         except ValueError as exc:
-            self.hotkey_status.setText(f"<span style='color:#d9534f'>{escape(str(exc))}</span>")
+            self.hotkey_status.setText(f"<span style='color:#ff7a6b'>{escape(str(exc))}</span>")
             return
         hotkey_service = getattr(self.overlay, "hotkey", None)
         error = hotkey_service.validate(text) if hotkey_service else ""
         if error:
-            self.hotkey_status.setText(f"<span style='color:#d9534f'>{escape(error)}</span>")
+            self.hotkey_status.setText(f"<span style='color:#ff7a6b'>{escape(error)}</span>")
             return
         if text == s.overlay_hotkey:
             return
@@ -1056,10 +1199,11 @@ class MainWindow(QMainWindow):
             logging.getLogger(__name__).info("有新版本 %s，分批推送还没轮到本机，先不提示", info["version"])
             return
         self._update_info = info
-        notes = f"<br><span style='color:#777'>{escape(info['notes'][:200])}</span>" if info.get("notes") else ""
+        notes = f"<br><span style='color:#9aa8be'>{escape(info['notes'][:200])}</span>" if info.get("notes") else ""
         # 打包后的程序都能先试增量更新；源码运行时只有带安装包地址的才能直接装
         direct = patch.install_root() is not None or (bool(info.get("url")) and not is_portable())
-        self.update_text.setText(f"<b>有新版本 {info['version']}</b>（当前 {__version__}）{notes}")
+        self.update_text.setText(f"<b style='color:#f0d68a'>有新版本 {escape(str(info['version']))}</b> "
+                                 f"<span style='color:#9aa8be'>（当前 {escape(str(__version__))}）</span>{notes}")
         self.btn_update.setText("立即更新" if direct else "去下载")
         self.update_bar.show()
         tray = getattr(self, "tray", None)
@@ -1069,14 +1213,23 @@ class MainWindow(QMainWindow):
                                        + (f"\n\n{self._data_msg}" if getattr(self, "_data_msg", "") else "")
                                        + "\n\n现在更新吗？")
             if ask == QMessageBox.Yes:
-                if self._worker:
-                    self._worker.wait(3000)  # 检查线程发完信号就结束，等它收尾再开始下载
-                self._start_update()
+                w = self._worker
+                if isinstance(w, QObject) and w.isRunning():
+                    triggered = [False]
+
+                    def _kick():
+                        if not triggered[0]:
+                            triggered[0] = True
+                            QTimer.singleShot(0, self._start_update)
+
+                    w.finished.connect(_kick)
+                else:
+                    self._start_update()
         elif tray and known != info["version"]:  # 同一个版本只弹一次通知；对局中先攒着
             text = f"有新版本 {info['version']}，打开主界面点「立即更新」。"
             if self._in_game():
                 logging.getLogger(__name__).info("对局中，新版本提示推迟到打完")
-                self._deferred_toast = text
+                _enqueue_deferred_toast(self, text)
             else:
                 self._toast(text)
 
@@ -1131,7 +1284,7 @@ class MainWindow(QMainWindow):
                         if is_portable() else "请下载新版本，直接覆盖安装，设置会保留。")
         box = QMessageBox(QMessageBox.Information, "更新", f"{reason}\n{instructions}", parent=self)
         b_pan = box.addButton("网盘下载", QMessageBox.AcceptRole)
-        b_site = box.addButton("官网下载", QMessageBox.ActionRole)
+        b_site = box.addButton("官网下载" if official.available() else "下载页", QMessageBox.ActionRole)
         box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(b_pan)
         box.exec()
@@ -1158,15 +1311,45 @@ class MainWindow(QMainWindow):
         if self._names or not heroes:
             return
         comp, self._names = hero_completer(self.engine.store, self)
-        comp.activated.connect(lambda text: (self.engine.set_hero(self._names.get(text, text)), self.search.clear()))
+        comp.activated.connect(self._completer_pick)
         comp.popup().setObjectName("heroPopup")
         self.search.setCompleter(comp)
 
-    def _search_pick(self):
-        t = self.search.text().strip()
-        if t:
-            self.engine.set_hero(self._names.get(t, t))
+    def _completer_pick(self, text: str) -> None:
+        comp = self.search.completer()
+        if comp is not None and comp.popup() is not None:
+            comp.popup().clearSelection()
+            comp.popup().setCurrentIndex(QModelIndex())
+        hid = self._names.get(text)
+        if hid:
+            self.engine.set_hero(hid)
             self.search.clear()
+            self.search_feedback.hide()
+
+    def _clear_hero(self) -> None:
+        self.search.clear()
+        self.search_feedback.hide()
+        self.engine.set_hero(None)
+
+    def _search_pick(self):
+        comp = self.search.completer()
+        if comp is not None:
+            popup = comp.popup()
+            if popup is not None and popup.isVisible() and popup.currentIndex().isValid():
+                sel = popup.selectionModel()
+                if sel is None or sel.hasSelection():
+                    return
+        t = self.search.text().strip()
+        if not t:
+            self.search_feedback.hide()
+            return
+        hid = self.engine.store.resolve_hero(self._names.get(t, t))
+        if not hid:
+            self.search_feedback.show()
+            return
+        self.engine.set_hero(hid)
+        self.search.clear()
+        self.search_feedback.hide()
 
     def _set_candidates(self, cands):
         ids = [c.get("id") for c in cands]
@@ -1178,14 +1361,19 @@ class MainWindow(QMainWindow):
             if it.widget():
                 it.widget().deleteLater()
         if cands:
-            self.cands.addWidget(QLabel("候选："))
+            self.cands.addWidget(theme.mark(QLabel("候选："), muted=True))
         for c in cands[:6]:
-            b = QPushButton(c.get("name") or c.get("id"))
-            b.clicked.connect(lambda _=False, hid=c.get("id"): self.engine.set_hero(hid))
+            b = theme.mark(QPushButton(c.get("name") or c.get("id")), chip=True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, hid=c.get("id"): (self.search_feedback.hide(), self.engine.set_hero(hid)))
             self.cands.addWidget(b)
         self.cands.addStretch(1)
 
     # ---------- 刷新 ----------
+
+    @staticmethod
+    def _set_html(widget, html: str) -> None:
+        _set_widget_html(widget, html)
 
     def refresh(self):
         if not self.isVisible():
@@ -1194,13 +1382,20 @@ class MainWindow(QMainWindow):
         self._ensure_completer()
         dd = snap.get("data", {})
         v = snap.get("vision", {})
-        self.status.setText(
-            f"<b>状态：</b>{PHASE_CN.get(snap.get('phase'), snap.get('phase'))}<br>"
-            f"<b>海克斯识别：</b>{VISION_CN.get(v.get('status'), v.get('status'))}"
-            f"{' · <span style=\"color:#d0533f\">游戏可能是全屏模式，无法识别。请在游戏内设置-窗口模式中选择无边框/窗口。</span>' if v.get('blank') else ''}<br>"
-            f"<b>数据：</b>{BANDS.get(dd.get('band_effective'), '全体')} · {data_status_html(dd)}")
+        phase = snap.get("phase")
+        dot = PHASE_DOT.get(phase, "#6d7b91")
+        dot_html = f"<span style='color:{dot}'>●</span> "
+        sep = " <span style='color:#44546d'>·</span> "
+        status_data = data_status_html(dd)
+        self._set_html(
+            self.status,
+            f"<span style='color:#9aa8be'>状态：</span>{dot_html}<span style='color:#eef2f8'>{escape(str(PHASE_CN.get(phase, phase)))}</span><br>"
+            f"<span style='color:#9aa8be'>海克斯识别：</span><span style='color:#eef2f8'>{escape(str(VISION_CN.get(v.get('status'), v.get('status'))))}</span>"
+            f"{' · <span style=\"color:#ff7a6b\">游戏可能是全屏模式，无法识别。请在游戏内设置-窗口模式中选择无边框/窗口。</span>' if v.get('blank') else ''}<br>"
+            f"<span style='color:#9aa8be'>数据：</span><span style='color:#c8aa6e'>{escape(str(BANDS.get(dd.get('band_effective'), '全体')))}</span>"
+            f"{sep}<span style='color:#b2c0d6'>{status_data}</span>")
         if hasattr(self, "about_data"):
-            self.about_data.setText("统计数据：" + data_status_html(dd))
+            self._set_html(self.about_data, "统计数据：" + status_data)
         dp = dd.get("data_progress")
         if dp:
             show_progress(self.data_progress, "统计数据更新中", dp.get("done"), dp.get("total"))
@@ -1215,22 +1410,25 @@ class MainWindow(QMainWindow):
             b = self.engine.hero_brief(hid)
             rating = []
             if b.get("grade"):
-                rating.append(f"评级 {b['grade']}")
+                gcol = GRADE_HEX.get(b["grade"], "#eef2f8")
+                rating.append(f"<b style='color:{gcol}'>评级 {escape(str(b['grade']))}</b>")
             if b.get("rank"):
-                rating.append(f"胜率排名 {b['rank']}/{b.get('total') or '?'}")
+                rating.append(f"<span style='color:#d4deed'>胜率排名 {b['rank']}/{b.get('total') or '?'}</span>")
             if show_win and r.get("win") is not None:
-                rating.append(f"胜率 {_pct(r['win'])}")
+                rating.append(f"<span style='color:#5fd38d'>胜率 {_pct(r['win'])}</span>")
             if r.get("pick") is not None:
-                rating.append(f"出场率 {_pct(r['pick'])}")
-            self.hero_label.setText(
-                f"<span style='font-size:18px'><b>{h['name']}</b></span> {h['nick']}<br>"
-                f"{' · '.join(rating)}")
+                rating.append(f"<span style='color:#9aa8be'>出场率 {_pct(r['pick'])}</span>")
+            tail = f"<br>{sep.join(rating)}" if rating else ""
+            self._set_html(
+                self.hero_label,
+                f"<span style='font-size:18px;color:#f3ebd8'><b>{escape(str(h.get('name') or ''))}</b></span> "
+                f"<span style='color:#9aa8be'>{escape(str(h.get('nick') or ''))}</span>{tail}")
         else:
-            self.hero_label.setText("<b>未识别到英雄，请手动选择</b>")
+            self._set_html(self.hero_label, "<b style='color:#b2c0d6'>未识别到英雄，请手动选择</b>")
         cs = snap.get("champ_select")
         if cs and (cs.get("bench") or cs.get("cards")):
             from .overlay import champ_select_summary
-            self.cs_label.setText(champ_select_summary(cs, show_win))
+            self._set_html(self.cs_label, champ_select_summary(cs, show_win))
             self.cs_label.show()
         else:
             self.cs_label.hide()
@@ -1240,68 +1438,109 @@ class MainWindow(QMainWindow):
                d.get("official_origin"), self.engine.icons.version, dd.get("band_effective"), show_win) if d else None
         if d and self._panel_hero != key:
             self._panel_hero = key
-            self.tab_hero.setText(self._hero_html(d, show_win))
+            self._set_html(self.tab_hero, self._hero_html(d, show_win))
         elif not d:
             self._panel_hero = None
-            self.tab_hero.setText("<span style='color:#777'>还没有选英雄</span>")
+            self._set_html(self.tab_hero, "<span style='color:#9aa8be'>还没有选英雄</span>")
         self._render_offer(snap.get("evaluation"), show_win,
                            (snap.get("offer") or {}).get("pending_columns"))
 
+    def _show_icon_tip(self, href: str) -> None:
+        tip = buildview.tooltip_from_href(href)
+        if tip:
+            QToolTip.showText(QCursor.pos(), tip, self.tab_hero)
+        else:
+            QToolTip.hideText()
+
     def _hero_html(self, d, show_win) -> str:
-        out = buildview.lines(d, self.engine.icons, show_win, size=28)
+        blocks = []
+        for line in buildview.lines(d, self.engine.icons, show_win, size=28):
+            top_gap = 8 if (blocks and "<b style='color:" in line and not line.startswith("　")) else 4
+            blocks.append(f"<div style='margin:{top_gap}px 0 3px 0'>{line}</div>")
         sk = buildview.skills_line(d, show_win)
         if sk:
-            out.append(sk)
+            blocks.append(f"<div style='margin:8px 0 3px 0'>{sk}</div>")
         top = [a for a in d.get("augments", []) if a.get("delta") is not None and a.get("sample") != "low"]
         top.sort(key=lambda a: -a["delta"])
         if top:
-            out.append("<b>推荐海克斯</b>")
+            blocks.append("<div style='margin:10px 0 4px 0'><b style='color:#e6c77c'>推荐海克斯</b></div>")
             for a in top[:8]:
-                out.append(f"　{a['name']} <span style='color:#777'>{RARITY_CN.get(a.get('rarity'), '')}"
-                           f" {a.get('tier') or ''}</span> <b style='color:#2e9d5b'>{a['delta']:+.1f}</b>")
-        # 每行一段、留点间距：图标行直接换行会上下贴在一起
-        return "".join(f"<p style='margin:0 0 5px 0'>{line}</p>" for line in out)
+                rcol = RARITY_COLOR.get(a.get("rarity"), "#9aa8be")
+                rcn = RARITY_CN.get(a.get("rarity"), "")
+                tier = escape(str(a.get("tier") or ""))
+                meta = f"<span style='color:{rcol}'>{rcn}</span>" if rcn else ""
+                if tier:
+                    meta += f" <span style='color:#9aa8be'>{tier}</span>"
+                blocks.append(f"<div style='margin:3px 0'>　<span style='color:#eef2f8'>{escape(str(a['name']))}</span> {meta} "
+                              f"<b style='color:#5fd38d'>{a['delta']:+.1f}</b></div>")
+        return "".join(blocks)
 
     def _render_offer(self, ev, show_win, pending=None):
+        frames = getattr(self, "offer_frames", ())
+        grid = getattr(self, "offer_grid", None)
         if not ev:
-            self.offer_advice.setText("<span style='color:#777'>未在选海克斯</span>")
-            for lab in self.offer_cards:
-                lab.setText("")
+            _set_widget_html(self.offer_advice, "<span style='color:#9aa8be'>未在选海克斯</span>")
+            for i, lab in enumerate(self.offer_cards):
+                _set_widget_html(lab, "")
+                if i < len(frames):
+                    vis = i < 3
+                    frames[i].setVisible(vis)
+                    _set_card_verdict(frames[i], "")
+                    if grid is not None:
+                        grid.setColumnStretch(i, 1 if vis else 0)
             return
         waiting = any(pending or ())
         pk = recommend.pentakill_text(ev.get("pentakill")) if not waiting else ""
         advice = "卡片更新中，等待识别确认" if waiting else ev['advice']
-        self.offer_advice.setText(f"<b style='font-size:15px'>{advice}</b>"
-                                  + (f"<br><span style='color:#7a4fd0'>{escape(pk)}</span>" if pk else ""))
-        for i, fr in enumerate(getattr(self, "offer_frames", ())):
-            fr.setVisible(i < max(3, len(ev["slots"])))
-        for lab, r in zip(self.offer_cards, ev["slots"]):
+        _set_widget_html(
+            self.offer_advice,
+            f"<span style='color:#c8aa6e'>◆</span> <b style='font-size:15px;color:#f3ebd8'>{escape(str(advice))}</b>"
+            + (f"<br><span style='color:#c89bff'>{escape(pk)}</span>" if pk else ""))
+        cols = max(3, min(len(self.offer_cards), len(ev["slots"])))
+        for i, fr in enumerate(frames):
+            vis = i < cols
+            fr.setVisible(vis)
+            if grid is not None:
+                grid.setColumnStretch(i, 1 if vis else 0)
+            if not vis and i < len(self.offer_cards):
+                _set_card_verdict(fr, "")
+                _set_widget_html(self.offer_cards[i], "")
+        for i, (lab, r) in enumerate(zip(self.offer_cards, ev["slots"])):
+            fr = frames[i] if i < len(frames) else None
             if pending and r["index"] < len(pending) and pending[r["index"]]:
-                lab.setText("<span style='color:#777'>识别中…</span>")
+                _set_card_verdict(fr, "")
+                _set_widget_html(lab, "<span style='color:#777'>识别中…</span>")
                 continue
+            _set_card_verdict(fr, r["verdict"])
             v, col = VERDICT_CN.get(r["verdict"], VERDICT_CN["unknown"])
             if r["verdict"] == "best" and r.get("sample_warning"):
                 v = "相对较好，仅供参考"
-            lines = [f"<b style='color:{col}'>{v}</b>", f"<b>{r.get('name') or '未识别'}</b>"]
-            meta = [RARITY_CN.get(r.get("rarity"), "")]
+            lines = [f"<b style='color:{col};font-size:13px'>{escape(str(v))}</b>",
+                     f"<b style='color:#f3ebd8;font-size:14px'>{escape(str(r.get('name') or '未识别'))}</b>"]
+            rcol = RARITY_COLOR.get(r.get("rarity"), "#9aa8be")
+            meta_parts = []
+            rcn = RARITY_CN.get(r.get("rarity"), "")
+            if rcn:
+                meta_parts.append(f"<span style='color:{rcol}'>{rcn}</span>")
             if r.get("tier"):
-                meta.append(f"{r['tier']}级")
-            lines.append("<span style='color:#777'>" + " ".join(m for m in meta if m) + "</span>")
+                meta_parts.append(f"<span style='color:#9aa8be'>{escape(str(r['tier']))}级</span>")
+            if meta_parts:
+                lines.append(" ".join(meta_parts))
             if r["verdict"] == "nodata":
                 note = recommend.NEW_NOTE if r.get("basis") == "new" else recommend.NODATA_NOTE
-                lines.append(f"<span style='color:#777'>{note}</span>")
+                lines.append(f"<span style='color:#9aa8be'>{escape(str(note))}</span>")
             if r.get("basis") == "pbe":
                 pbe = f"测试服 {r['pbe_games']} 局 · 胜率 {_pct(r['pbe_win'])}，" if r.get("pbe_games") else ""
-                lines.append(f"<span style='color:#777'>{pbe}{recommend.PBE_NOTE}</span>")
+                lines.append(f"<span style='color:#9aa8be'>{pbe}{escape(str(recommend.PBE_NOTE))}</span>")
             if r.get("score") is not None:
-                s = f"{r['score']:+.1f}"
+                s = f"<b style='color:#eef2f8'>{r['score']:+.1f}</b>"
                 if show_win and recommend.win_text(r):
-                    s += " · " + recommend.win_text(r)
+                    s += f" <span style='color:#4a5d78'>·</span> <span style='color:#c7d4e6'>{escape(str(recommend.win_text(r)))}</span>"
                 if r.get("thin") or r.get("sample_warning"):
                     warn = "⚠ 样本太少" if r.get("thin") == "too_few" else "样本偏少"
-                    s += f" · <span style='color:#ff7a6b'>{warn}</span>"
+                    s += f" <span style='color:#4a5d78'>·</span> <span style='color:#ff7a6b'>{warn}</span>"
                 lines.append(s)
-            lab.setText("<br>".join(lines))
+            _set_widget_html(lab, "<br>".join(lines))
 
     # ---------- 窗口行为 ----------
 
@@ -1313,24 +1552,41 @@ class MainWindow(QMainWindow):
         if compact == self._compact:
             return
         self._compact = compact
-        self._root_layout.setContentsMargins(*((16, 6, 16, 6) if compact else (16, 14, 16, 14)))
+        self._root_layout.setContentsMargins(*((16, 6, 16, 6) if compact else (16, 12, 16, 12)))
         self._root_layout.setSpacing(5 if compact else 10)
         for lay in self._card_layouts:
-            lay.setContentsMargins(*((14, 5, 14, 5) if compact else (14, 12, 14, 12)))
-            lay.setSpacing(4 if compact else 8)
+            lay.setContentsMargins(*((14, 5, 14, 5) if compact else (14, 10, 14, 10)))
+            lay.setSpacing(4 if compact else 6)
         size = 26 if compact else 40
         self._logo.setPixmap(app_icon().pixmap(size, size))
         self.about_data.setVisible(not compact)  # 上面状态里有同样的内容
         self.about_note.setVisible(not compact)
 
     def show_and_raise(self):
-        screen = self.screen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen:
             available = screen.availableGeometry()
             self.resize(min(self.width(), max(360, available.width() - 16)),
                         min(self.height(), max(260, available.height() - 48)))
         self.show()
         self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        screens = [s.availableGeometry() for s in QApplication.screens()]
+        if screen is not None:
+            avail_cur = screen.availableGeometry()
+            if avail_cur not in screens:
+                screens.insert(0, avail_cur)
+        frame = self.frameGeometry()
+        min_w = min(80, max(1, frame.width()))
+        min_h = min(40, max(1, frame.height()))
+        on_screen = any(
+            (inter := g.intersected(frame)).width() >= min_w and inter.height() >= min_h
+            for g in screens
+        )
+        if screens and not on_screen:
+            target = screen.availableGeometry() if screen else screens[0]
+            x = max(target.left(), target.left() + (target.width() - self.width()) // 2)
+            y = max(target.top(), target.top() + (target.height() - self.height()) // 2)
+            self.move(x, y)
         self.raise_()
         self.activateWindow()
         self.refresh()
@@ -1353,7 +1609,8 @@ class Tray(QSystemTrayIcon):
     def __init__(self, engine, window: MainWindow, overlay):
         super().__init__(app_icon())
         self.engine, self.window, self.overlay = engine, window, overlay
-        self.setToolTip(f"海克斯大乱斗助手 v{__version__}")
+        self._last_tip = f"海克斯大乱斗助手 v{__version__}"
+        self.setToolTip(self._last_tip)
         m = QMenu()
         m.setObjectName("tray")
         m.addAction("打开主界面", window.show_and_raise)
@@ -1369,10 +1626,21 @@ class Tray(QSystemTrayIcon):
         m.addAction("退出", self.quit)
         self.setContextMenu(m)
         self._menu = m
+        self.destroyed.connect(self._cleanup_menu)
         self.activated.connect(self._activated)
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.timeout.connect(self._tooltip)
         self.timer.start(3000)
+
+    def _cleanup_menu(self, *_) -> None:
+        m = getattr(self, "_menu", None)
+        if m is not None:
+            self._menu = None
+            try:
+                m.close()
+                m.deleteLater()
+            except RuntimeError:
+                pass
 
     def _activated(self, reason):
         if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
@@ -1392,9 +1660,16 @@ class Tray(QSystemTrayIcon):
     def _tooltip(self):
         s = self.engine.snapshot()
         h = s.get("hero")
-        self.setToolTip(f"海克斯大乱斗助手 v{__version__}\n" + PHASE_CN.get(s.get("phase"), "") +
-                        (f"\n英雄：{h['name']}" if h else ""))
+        tip = (f"海克斯大乱斗助手 v{__version__}\n" + PHASE_CN.get(s.get("phase"), "")
+               + (f"\n英雄：{h['name']}" if h else ""))
+        if tip != self._last_tip:
+            self._last_tip = tip
+            self.setToolTip(tip)
 
     def quit(self):
+        self.timer.stop()
         self.hide()
+        self._cleanup_menu()
+        if getattr(self, "overlay", None) is not None and hasattr(self.overlay, "close"):
+            self.overlay.close()
         quit_app(self.engine)
