@@ -13,8 +13,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/128.0 Safari/537.36"
 )
 
-_session = requests.Session()
-_session.headers.update({"User-Agent": UA, "Accept": "application/json,*/*"})
+_tls = threading.local()
 _lock = threading.Lock()
 _last_request = 0.0
 # 两次请求之间至少间隔多少秒；所有数据源共用，保证低频。
@@ -25,30 +24,64 @@ class FetchError(RuntimeError):
     pass
 
 
+def _new_session() -> requests.Session:
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": UA, "Accept": "application/json,*/*"})
+    return sess
+
+
+# 保留主线程兼容引用；外部旧代码或测试替换 _session 时自动生效
+_main_session = _new_session()
+_tls.session = _main_session
+_session = _main_session
+
+
+def _get_session() -> requests.Session:
+    """每线程独立 Session，避免跨线程共享 requests.Session 引发连接池竞争。"""
+    if _session is not _main_session:
+        return _session
+    sess = getattr(_tls, "session", None)
+    if sess is None:
+        sess = _new_session()
+        _tls.session = sess
+    return sess
+
+
+def _split_timeout(timeout):
+    if isinstance(timeout, (int, float)):
+        return (min(6.0, float(timeout)), float(timeout))
+    return timeout
+
+
 def _throttle() -> None:
     global _last_request
     with _lock:
-        wait = _last_request + MIN_INTERVAL - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        _last_request = time.monotonic()
+        now = time.monotonic()
+        target = now if _last_request == 0.0 else max(now, _last_request + MIN_INTERVAL)
+        _last_request = target
+    wait = target - now
+    if wait > 0:
+        time.sleep(wait)
 
 
 def get(url: str, *, timeout: float = 20, retries: int = 2, referer: str | None = None) -> requests.Response:
     headers = {"Referer": referer} if referer else None
     last: Exception | None = None
+    sess = _get_session()
+    req_timeout = _split_timeout(timeout)
     for attempt in range(retries + 1):
         _throttle()
         try:
-            r = _session.get(url, timeout=timeout, headers=headers)
+            r = sess.get(url, timeout=req_timeout, headers=headers)
             if r.status_code == 200:
                 return r
             last = FetchError(f"HTTP {r.status_code} {url}")
-            if r.status_code in (403, 404):
+            if 400 <= r.status_code < 500 and r.status_code != 429:
                 break
         except requests.RequestException as e:  # 连接错误、超时
             last = e
-        time.sleep(0.8 * (attempt + 1))
+        if attempt < retries:
+            time.sleep(0.8 * (attempt + 1))
     raise FetchError(str(last))
 
 
@@ -58,13 +91,26 @@ def get_json(url: str, **kw):
     return json.loads(r.content.decode("utf-8-sig"))
 
 
-def fetch(url: str, *, timeout: float = 30, headers: dict | None = None, on_bytes=None, request=None) -> bytes:
+def fetch(url: str, *, timeout: float = 30, headers: dict | None = None, on_bytes=None,
+          request=None, session: requests.Session | None = None, max_bytes: int | None = None) -> bytes:
     """边下边报进度的下载（更新文件、统计数据用）：每收到一块就调 on_bytes(这一块的字节数)。"""
-    get_response = requests.get if request is None else request
-    with get_response(url, headers=headers, timeout=timeout, stream=True) as r:
+    if request is not None:
+        get_response = request
+    elif session is not None:
+        get_response = session.get
+    else:
+        get_response = requests.get
+    req_timeout = _split_timeout(timeout)
+    with get_response(url, headers=headers, timeout=req_timeout, stream=True) as r:
         r.raise_for_status()
         chunks = []
+        total = 0
         for chunk in r.iter_content(64 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise FetchError(f"响应超过大小上限（{max_bytes} 字节）：{url}")
             chunks.append(chunk)
             if on_bytes:
                 on_bytes(len(chunk))
@@ -74,7 +120,7 @@ def fetch(url: str, *, timeout: float = 30, headers: dict | None = None, on_byte
 def head_ok(url: str, timeout: float = 10) -> bool:
     _throttle()
     try:
-        r = _session.head(url, timeout=timeout, allow_redirects=True)
+        r = _get_session().head(url, timeout=_split_timeout(timeout), allow_redirects=True)
         return r.status_code == 200
     except requests.RequestException:
         return False

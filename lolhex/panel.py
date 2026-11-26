@@ -26,7 +26,7 @@ def by_win(rows: list[dict], min_games: int = 0) -> list[dict]:
         return x.get("pick") or x.get("games") or 0
     top = max((share(x) for x in rows), default=0)
     keep = [x for x in rows if x.get("win") is not None and share(x) >= top * MIN_SHARE
-            and (x.get("games") or min_games) >= min_games]
+            and (x.get("games") is None or x["games"] >= min_games)]
     return sorted(keep, key=lambda x: -x["win"])
 
 
@@ -37,27 +37,42 @@ def hero_panel(store, hero_key, k: int = 300, *, allow_network: bool = True) -> 
     data = store.hero(hid, allow_network=allow_network) or {}
     ag = store.win_data(hid, allow_network=allow_network) or {}
     ag_augs = ag.get("augments") or {}
+    augments = store.augments
+    excluded = store.excluded_augments() if hasattr(store, "excluded_augments") else {}
     # 测试服数据的新海克斯：只显示测试服胜率，不算 Δ，不进「推荐海克斯」排行（不是同一个版本的数据）
     provisional = store.provisional_augments() if hasattr(store, "provisional_augments") else {}
     blend = recommend.band_blend(store, hid, ag, k)  # 选了分段：Δ 和三选一一样按分段、全体综合
 
     augs = []
     for a in data.get("augments", []):
-        meta = store.augments.get(a["id"], {})
-        x = ag_augs.get(a["id"]) or {}
+        aid = a["id"]
+        if aid in recommend.HIDDEN_AUGMENTS or aid in excluded:
+            continue
+        meta = augments.get(aid, {})
+        raw_name = meta.get("name")
+        if not raw_name:
+            from .i18n import chinese_augment_name
+            raw_name = chinese_augment_name(aid) or aid
+        x = ag_augs.get(aid) or {}
+        bl = (blend or {}).get(aid)
         d = None
-        if a["id"] in provisional:
+        if aid in provisional:
             pass
         elif blend is not None:
-            d = (blend.get(a["id"]) or {}).get("delta")
+            d = bl.get("delta") if bl else None
         elif x.get("win") is not None and x.get("games") and ag.get("sample_win") is not None:
             d = recommend.smoothed_delta(x["win"], x["games"], ag["sample_win"], k)
-        augs.append({**a, "name": meta.get("name", a["id"]), "icon": meta.get("icon"),
+        if aid in provisional:
+            source = "pbe" if x else None
+        elif x or bl:
+            source = "public"
+        else:
+            source = None
+        augs.append({**a, "name": recommend.display_name(aid, raw_name), "icon": meta.get("icon"),
                      "desc": meta.get("desc"), "win": x.get("win"), "games": x.get("games"),
-                     "source": ("pbe" if a["id"] in provisional else "public") if x else None,
+                     "source": source,
                      "delta": None if d is None else round(d, 2),
-                     "sample": recommend.sample_level(((blend or {}).get(a["id"]) or {}).get("games_all")
-                                                      or x.get("games"))})
+                     "sample": recommend.sample_level((bl or {}).get("games_all") or x.get("games"))})
 
     items = store.items
 

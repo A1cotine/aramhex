@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import os
 import traceback
+import uuid
 from pathlib import Path
 
 
@@ -35,29 +37,71 @@ def _theme_check(app) -> bool:
     return all(not QPixmap(theme.asset(f"{n}{x}.png")).isNull() for n in ("check", "chevron") for x in ("", "@2x", "@3x"))
 
 
+def _deps_check() -> dict:
+    """检查核心离线依赖（rapidfuzz、mss）可正常导入并调用。"""
+    import mss
+    from rapidfuzz import fuzz
+
+    ratio = float(fuzz.ratio("虚幻武器", "虚幻武器"))
+    return {"rapidfuzz_ratio": ratio, "mss_ok": hasattr(mss, "mss"),
+            "deps_ok": ratio == 100.0 and hasattr(mss, "mss")}
+
+
 def run(report_path: str) -> int:
     report = {"success": False}
     try:
         from PySide6.QtCore import qVersion
         from PySide6.QtGui import QPixmap
-        from PySide6.QtNetwork import QNetworkAccessManager
+        from PySide6.QtNetwork import QLocalServer, QNetworkAccessManager
         from PySide6.QtWidgets import QApplication, QWidget
         from . import __version__, official
-        app = QApplication([])
+        from .ui.mainwindow import app_icon
+
+        existing_app = QApplication.instance()
+        app = existing_app or QApplication([])
         widget = QWidget()
         widget.resize(32, 32)
         widget.ensurePolished()
         pixmap = QPixmap(widget.size())
         widget.render(pixmap)
+
+        icon = app_icon()
+        icon_pm = icon.pixmap(32, 32)
+        icon_ok = not icon.isNull() and not icon_pm.isNull()
+
+        srv_name = f"aramhex-selftest-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        QLocalServer.removeServer(srv_name)
+        server = QLocalServer()
+        ipc_ok = bool(server.listen(srv_name))
+        server.close()
+        QLocalServer.removeServer(srv_name)
+
         network = QNetworkAccessManager()
         app.processEvents()
-        report.update(version=__version__, official=official.available(), qt=qVersion(), platform=app.platformName(),
-                      network_class=network.metaObject().className(), gui_ok=not pixmap.isNull())
+        report.update(
+            version=__version__,
+            official=official.available(),
+            qt=qVersion(),
+            platform=app.platformName(),
+            network_class=network.metaObject().className(),
+            gui_ok=not pixmap.isNull(),
+            icon_ok=icon_ok,
+            ipc_ok=ipc_ok,
+        )
         widget.close()
+        report.update(_deps_check())
         report.update(_vision_check())
         report["theme_ok"] = _theme_check(app)
-        report["success"] = report["gui_ok"] and report["ocr_ok"] and report["theme_ok"]
-        app.quit()
+        report["success"] = bool(
+            report["gui_ok"]
+            and report["icon_ok"]
+            and report["ipc_ok"]
+            and report["theme_ok"]
+            and report["deps_ok"]
+            and report["ocr_ok"]
+        )
+        if existing_app is None:
+            app.quit()
     except Exception:
         report["error"] = traceback.format_exc()
     Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

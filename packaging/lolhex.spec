@@ -40,18 +40,39 @@ a = Analysis(
 )
 check_binary_sources(a.binaries, [sys.prefix, sys.base_prefix, os.environ["SystemRoot"], Path(SPEC).parent.parent])
 
-# 精简：去掉用不到的大文件（压缩后共约 20MB）。打包后的自检会跑一遍 OpenCV 和文字识别，确认没删到要用的。
-# - opencv_videoio_ffmpeg：视频解码，我们只处理截图
-# - opengl32sw.dll：Qt 的软件 OpenGL，界面只用 Widgets
-# - PIL 的 _avif：AVIF 图片格式
-# - qdirect2d.dll：Qt 的 Direct2D 平台插件，用的是 qwindows
-# - PySide6/translations：Qt 自带界面的翻译，程序没有加载
-DROP_BINARIES = ("opencv_videoio_ffmpeg", "opengl32sw.dll", "PIL/_avif.", "platforms/qdirect2d.dll")
+# 精简：去掉用不到的大文件和零引用插件（保留 qico.dll、Qt6Network、PIL/_imagingft、qwindows.dll 与 OCR 模型）。
+# 打包后的自检会跑一遍 Qt、主题、图标解码、本地 IPC、OpenCV 和文字识别，确认没删到要用的。
+DROP_BINARIES = (
+    "opencv_videoio_ffmpeg",
+    "opengl32sw.dll",
+    "PIL/_avif.",
+    "platforms/qdirect2d.dll",
+    "Qt6Svg.dll",
+    "iconengines/qsvgicon.dll",
+    "imageformats/qsvg.dll",
+    "imageformats/qjpeg.dll",
+    "imageformats/qwebp.dll",
+    "imageformats/qtiff.dll",
+    "imageformats/qicns.dll",
+    "imageformats/qgif.dll",
+    "imageformats/qtga.dll",
+    "imageformats/qwbmp.dll",
+    "plugins/tls/",
+    "plugins/networkinformation/",
+    "platforms/qoffscreen.dll",
+    "platforms/qminimal.dll",
+    "generic/qtuiotouchplugin.dll",
+    "PIL/_webp.",
+    "PIL/_imagingcms.",
+    "PIL/_imagingtk.",
+)
+_DROP_LOWER = tuple(k.lower() for k in DROP_BINARIES)
 
 
 def _keep(entry):
     name = entry[0].replace("\\", "/")
-    return not any(k in name for k in DROP_BINARIES) and not name.startswith("PySide6/translations/")
+    name_low = name.lower()
+    return not any(k in name_low for k in _DROP_LOWER) and not name.startswith("PySide6/translations/")
 
 
 a.binaries = [b for b in a.binaries if _keep(b)]
