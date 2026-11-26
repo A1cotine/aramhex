@@ -54,6 +54,12 @@ jobs:
       - name: 打包
         run: pwsh -NoProfile -File packaging/build.ps1 -PythonExe python
 
+      - name: 验证安装、覆盖升级和卸载隔离
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          ./packaging/test-installer.ps1 -Compiler $compiler -Payload build/dist/AramHex -Version $version
+
       - name: 增量更新文件（updates 分支）
         run: |
           # 先于 Release 推送：用户一看到新版本，增量更新的清单和文件就已经在了

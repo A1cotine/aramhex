@@ -24,3 +24,13 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q
+      - name: 浮窗跨缩放回归
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          foreach ($factor in '1.25','1.5','2') {
+            $env:QT_SCALE_FACTOR = $factor
+            python -m pytest -q tests/test_overlay_fit.py tests/test_overlay_scale.py tests/test_pending_badge_visibility.py tests/test_display_transitions.py tests/test_full_scan_badge_bounds.py
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
