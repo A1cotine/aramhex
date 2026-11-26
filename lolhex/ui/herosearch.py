@@ -28,4 +28,6 @@ def hero_completer(store, parent=None) -> tuple[QCompleter, dict[str, str]]:
     comp.setCompletionRole(Qt.UserRole)
     comp.setCaseSensitivity(Qt.CaseInsensitive)
     comp.setFilterMode(Qt.MatchContains)
+    from .theme import COMPLETER_QSS
+    comp.popup().setStyleSheet(COMPLETER_QSS)
     return comp, names
