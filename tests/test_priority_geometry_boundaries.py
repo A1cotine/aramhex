@@ -3,7 +3,7 @@
 import pytest
 
 from lolhex.vision.ocr import ReadPlan
-from lolhex.vision.title_rows import title_plan
+from lolhex.vision.title_rows import row_candidates, title_plan
 
 
 def quad(x0, y0, x1, y1):
@@ -87,3 +87,40 @@ def test_4k_independent_columns_survive_both_rounding_boundaries(first_fraction,
     plan = title_plan(boxes, (0, 1, 2), 2160, 1600 / 2919, (460, 216))
 
     assert plan == (None if four_columns else ReadPlan((0, 1, 2), 2))
+
+
+@pytest.mark.parametrize(
+    ("y0", "y1", "included"),
+    [(195.99, 215.99, True), (196.01, 215.01, False)],
+    ids=["row-inside-64px", "row-outside-65px"],
+)
+def test_row_candidates_matches_4k_vertical_rounding_boundary(y0, y1, included):
+    boxes = [quad(150, 160.01, 250, 180.01), quad(500, y0, 600, y1)]
+    expected = (0, 1) if included else ()
+    assert row_candidates(boxes, 2160, 1600 / 2919, (460, 216)) == expected
+
+
+@pytest.mark.parametrize(
+    ("first_fraction", "x0", "x1", "included"),
+    [(.01, 276.99, 313.99, False), (.99, 275.01, 315.01, True)],
+    ids=["sep-172.5px", "sep-173px"],
+)
+def test_row_candidates_matches_4k_horizontal_rounding_boundary(first_fraction, x0, x1, included):
+    boxes = [quad(180 + first_fraction, 160, 220 + first_fraction, 180), quad(x0, 160, x1, 180)]
+    expected = (0, 1) if included else ()
+    assert row_candidates(boxes, 2160, 1600 / 2919, (460, 216)) == expected
+
+
+def test_row_candidates_keeps_bridged_anchor_row_and_falls_back_on_invalid_input():
+    # Box 0 and Box 2 are 0.05H apart vertically, but Box 1 bridges both within 0.03H
+    # while Box 0 and Box 2 span >0.08H horizontally: _pick_row anchored at Box 1 can pair them.
+    boxes = [
+        quad(100, 390, 140, 410),  # cy=400, cx=120
+        quad(160, 415, 200, 435),  # cy=425, cx=180
+        quad(220, 440, 260, 460),  # cy=450, cx=240 (span 120 > 0.08*1000=80)
+        quad(500, 700, 560, 720),  # isolated
+    ]
+    assert row_candidates(boxes, 1000, 1.0, (0, 0)) == (0, 1, 2)
+    assert row_candidates([quad(0, 0, float("nan"), 10)], 1000, 1.0, (0, 0)) is None
+    assert row_candidates([()], 1000, 1.0, (0, 0)) is None
+    assert row_candidates(boxes, 1000, 0.0, (0, 0)) is None

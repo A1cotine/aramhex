@@ -38,6 +38,42 @@ def title_groups(boxes, reference):
     return [indices for _, indices in sorted(choices)[:4]]
 
 
+def _mapped_centers(boxes, scale, offset):
+    if not math.isfinite(scale) or scale <= 0:
+        return None
+    mapped = []
+    for raw in boxes:
+        points = list(raw)
+        if not points or not all(math.isfinite(float(v)) for point in points for v in point):
+            return None
+        bounds = (min(p[0] for p in points), min(p[1] for p in points),
+                  max(p[0] for p in points), max(p[1] for p in points))
+        b = tuple(int(int(v)/scale)+offset[j % 2] for j, v in enumerate(bounds))
+        mapped.append(((b[0]+b[2])/2, (b[1]+b[3])/2))
+    return mapped
+
+
+def row_candidates(boxes, height, scale, offset):
+    """检测框中几何上可能参与 _pick_row（至少两列水平分开）的索引升序元组。
+
+    任一框坐标非有限或缺失时返回 None，调用方退回完整认字。
+    """
+    if not math.isfinite(height) or height <= 0:
+        return None
+    mapped = _mapped_centers(boxes, scale, offset)
+    if mapped is None:
+        return None
+    radius, separation = .03*height, .08*height
+    eligible = set()
+    for _, cy in mapped:
+        row = [j for j, (_, y) in enumerate(mapped) if abs(y-cy) < radius]
+        if len(row) >= 2:
+            xs = [mapped[j][0] for j in row]
+            if max(xs)-min(xs) > separation:
+                eligible.update(row)
+    return tuple(sorted(eligible))
+
+
 def title_plan(boxes, candidate, height, scale, offset):
     """Read a complete detector-order prefix and every possible row neighbour.
 
@@ -45,14 +81,11 @@ def title_plan(boxes, candidate, height, scale, offset):
     Its maximum independent horizontal count must therefore be at most three.
     Coordinates follow TextLine's two integer conversions exactly.
     """
-    mapped = []
-    for raw in boxes:
-        if not all(math.isfinite(float(v)) for point in raw for v in point):
-            return None
-        bounds = (min(p[0] for p in raw), min(p[1] for p in raw),
-                  max(p[0] for p in raw), max(p[1] for p in raw))
-        b = tuple(int(int(v)/scale)+offset[j % 2] for j, v in enumerate(bounds))
-        mapped.append(((b[0]+b[2])/2, (b[1]+b[3])/2))
+    if not math.isfinite(height) or height <= 0:
+        return None
+    mapped = _mapped_centers(boxes, scale, offset)
+    if mapped is None:
+        return None
     end = max(candidate)
     radius, separation = .03*height, .08*height
     neighbours = [[j for j, (_, y) in enumerate(mapped) if abs(y-cy) < radius]

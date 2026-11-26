@@ -222,3 +222,79 @@ def test_wrong_calibration_body_names_cannot_replace_earlier_real_titles():
     assert all(offer.slots==['0','1','2'] for offer in offers)
     assert offers[0].boxes==offers[1].boxes
     assert calls==[list(range(6))] and det.cost['full_early']==1
+
+
+def test_select_skips_isolated_boxes_and_keeps_original_order():
+    o, calls, _ = prepared(6)
+    lines, stats = o.detect_prioritized(np.zeros((100, 400, 3), dtype=np.uint8),
+                                        lambda boxes: [], lambda lines, prefix: False,
+                                        select=lambda boxes: ())
+    assert lines == [] and calls == [] and stats == {'detected': 6, 'recognized': 0, 'early': False}
+
+    o2, calls2, _ = prepared(6)
+    lines2, stats2 = o2.detect_prioritized(np.zeros((100, 400, 3), dtype=np.uint8),
+                                           lambda boxes: [], lambda lines, prefix: False,
+                                           select=lambda boxes: (4, 1))
+    assert [ln.text for ln in lines2] == ['private-1', 'private-4']
+    assert calls2 == [[1, 4]] and stats2 == {'detected': 6, 'recognized': 2, 'early': False}
+
+
+@pytest.mark.parametrize('bad', [None, (0, 0), (0, 99), (True,), 'bad', 123])
+def test_invalid_or_failing_select_falls_back_to_all_crops(bad):
+    o, calls, _ = prepared(4)
+    lines, stats = o.detect_prioritized(np.zeros((100, 400, 3), dtype=np.uint8),
+                                        lambda boxes: [], lambda lines, prefix: False,
+                                        select=lambda boxes: bad)
+    assert len(lines) == 4 and calls == [[0, 1, 2, 3]] and stats['recognized'] == 4
+
+    o2, calls2, _ = prepared(4)
+    def broken(boxes):
+        raise RuntimeError('selector error')
+    lines2, stats2 = o2.detect_prioritized(np.zeros((100, 400, 3), dtype=np.uint8),
+                                           lambda boxes: [], lambda lines, prefix: False,
+                                           select=broken)
+    assert len(lines2) == 4 and calls2 == [[0, 1, 2, 3]] and stats2['recognized'] == 4
+
+
+def test_full_scan_skips_isolated_ui_text_and_respects_cloud_toggle(monkeypatch):
+    from lolhex import cloud
+    from lolhex.vision.detector import AugmentDetector, BAND, DETECT_MAX_W
+    from lolhex.vision.matcher import NameMatcher
+
+    W, H = 1920, 1080
+    x0, y0 = int(BAND[0] * W), int(BAND[1] * H)
+    scale = min(1.0, DETECT_MAX_W / (int(BAND[2] * W) - x0))
+    # 5 vertically isolated boxes (spaced > 0.03H apart), no horizontal row possible.
+    raw = [box((400 + i * 180 - x0) * scale, (200 + i * 110 - y0) * scale,
+               (520 + i * 180 - x0) * scale, (230 + i * 110 - y0) * scale) for i in range(5)]
+    o, calls, _ = prepared(5, texts=['虚幻武器', '金币 1400', '冷却 12 秒', '击杀', '商店'])
+    o._regions = lambda img: (raw, [np.full((2, 3, 3), i, dtype=np.uint8) for i in range(5)], 0.25)
+
+    det = AugmentDetector(NameMatcher({'1029': '虚幻武器'}), ocr=o)
+    assert det.scan_full(np.zeros((H, W, 3), dtype=np.uint8)) is None
+    assert calls == [] and det.last_full_no_row and not det.last_full_no_text
+    assert det.last_full_diag['detected'] == 5 and det.last_full_diag['recognized'] == 0
+    assert det.last_full_diag['eligible'] == 0 and det.last_full_diag['det_ms'] == 250.0
+    assert det.last_full_diag['rec_ms'] == 0.0
+
+    # Cloud switch off reverts to full recognition.
+    orig = cloud.feature
+    monkeypatch.setattr(cloud, 'feature', lambda name, default=True: False if name == 'full_row_filter' else orig(name, default))
+    assert det.scan_full(np.zeros((H, W, 3), dtype=np.uint8)) is None
+    assert calls == [[0, 1, 2, 3, 4]] and det.last_full_diag['recognized'] == 5
+
+
+def test_empty_detection_records_actual_detection_elapsed(monkeypatch):
+    from rapidocr.main import RapidOCRError
+    import lolhex.vision.ocr as module
+
+    ticks = iter([10.0, 11.2])
+    monkeypatch.setattr(module.time, 'perf_counter', lambda: next(ticks))
+    o = OCR.__new__(OCR)
+    o._engine = SimpleNamespace(
+        load_img=lambda img: img,
+        preprocess_img=lambda img: (img, None),
+        detect_and_crop=lambda *args: (_ for _ in ()).throw(RapidOCRError('empty')),
+    )
+    boxes, crops, det_s = o._regions(np.zeros((10, 10, 3), dtype=np.uint8))
+    assert boxes == [] and crops == [] and det_s == pytest.approx(1.2)
