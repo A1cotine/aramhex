@@ -139,32 +139,56 @@ class IconBank:
         return Match(hid, best, second)
 
     @classmethod
-    def from_dir(cls, folder: Path, heroes: dict[str, dict], extra: dict[str, np.ndarray] | None = None) -> "IconBank":
-        """folder 里是腾讯头像缓存（{alias}.png），缺的用内置的；extra 是拳头客户端头像（client_icons()），只取 heroes 里有的英雄。"""
+    def from_dir(cls, folder: Path, heroes: dict[str, dict], extra: dict[str, np.ndarray] | None = None,
+                 *, release_bundled: bool = True) -> "IconBank":
+        """folder 里是腾讯头像缓存（{alias}.png），缺的用内置的；extra 是拳头客户端头像（client_icons()），只取 heroes 里有的英雄。
+        建库完成后默认释放全局内置 PNG 字节缓存（保留内置可用键集合，需要时可按需重载）。"""
         icons: dict[str, list[np.ndarray]] = {}
-        bundled = hero_icons()
-        for hid, h in heroes.items():
-            alias = h.get("alias")
-            p = folder / f"{alias}.png"
-            img = cv2.imdecode(np.fromfile(str(p), np.uint8), cv2.IMREAD_COLOR) if p.is_file() else None
-            if img is None and alias in bundled:  # 缓存没有（第一次运行、下载失败）：用内置的
-                img = cv2.imdecode(np.frombuffer(bundled[alias], np.uint8), cv2.IMREAD_COLOR)
-            if img is not None:
-                icons.setdefault(hid, []).append(img)
-            if extra and hid in extra:
-                icons.setdefault(hid, []).append(extra[hid])
-        return cls(icons)
+        bundled: dict[str, bytes] | None = None
+        try:
+            for hid, h in heroes.items():
+                alias = h.get("alias")
+                p = folder / f"{alias}.png"
+                img = cv2.imdecode(np.fromfile(str(p), np.uint8), cv2.IMREAD_COLOR) if p.is_file() else None
+                if img is None:  # 缓存没有（第一次运行、下载失败）：用内置的
+                    if bundled is None:
+                        bundled = hero_icons()
+                    if alias in bundled:
+                        img = cv2.imdecode(np.frombuffer(bundled[alias], np.uint8), cv2.IMREAD_COLOR)
+                if img is not None:
+                    icons.setdefault(hid, []).append(img)
+                if extra and hid in extra:
+                    icons.setdefault(hid, []).append(extra[hid])
+            return cls(icons)
+        finally:
+            if release_bundled:
+                release_hero_icons()
 
 
 CLIENT_ICONS = Path(__file__).resolve().parent.parent / "data" / "client_icons.json"
 HERO_ICONS = Path(__file__).resolve().parent.parent / "data" / "hero_icons.json"
 _hero_icons: dict[str, bytes] | None = None
+_hero_icon_keys: frozenset[str] | None = None
+_hero_icon_keys_path: Path | None = None
+
+
+def release_hero_icons() -> None:
+    """释放常驻内存的内置 PNG 原始字节字典，保留内置可用键集合以供后续快速判定。"""
+    global _hero_icons
+    _hero_icons = None
+
+
+def _bundled_icon_aliases(path: Path = HERO_ICONS) -> frozenset[str]:
+    """内置腾讯头像已包含的 alias 集合；若已读取过则直接复用轻量的键集合，避免重复把整份 PNG 读回内存。"""
+    if path == HERO_ICONS and _hero_icon_keys is not None and _hero_icon_keys_path == HERO_ICONS:
+        return _hero_icon_keys
+    return frozenset(hero_icons(path))
 
 
 def hero_icons(path: Path = HERO_ICONS) -> dict[str, bytes]:
-    """内置的腾讯头像 {alias: PNG 原始字节}；文件没有或坏了就返回空（全靠下载）。读一次就记住。"""
-    global _hero_icons
-    if _hero_icons is not None and path == HERO_ICONS:
+    """内置的腾讯头像 {alias: PNG 原始字节}；文件没有或坏了就返回空（全靠下载）。按需加载，可释放后重载。"""
+    global _hero_icons, _hero_icon_keys, _hero_icon_keys_path
+    if _hero_icons is not None and path == HERO_ICONS and _hero_icon_keys_path == HERO_ICONS:
         return _hero_icons
     import base64
     import json
@@ -176,6 +200,8 @@ def hero_icons(path: Path = HERO_ICONS) -> dict[str, bytes]:
         out = {}
     if path == HERO_ICONS:
         _hero_icons = out
+        _hero_icon_keys = frozenset(out)
+        _hero_icon_keys_path = HERO_ICONS
     return out
 
 
@@ -200,7 +226,7 @@ def ensure_icons(folder: Path, heroes: dict[str, dict]) -> int:
     """下载缺少的英雄头像（内置里已有的不下），返回新下载的数量。失败的下次再试。"""
     from ..data import http
     folder.mkdir(parents=True, exist_ok=True)
-    bundled = hero_icons()
+    bundled = _bundled_icon_aliases()
     n = 0
     for h in heroes.values():
         alias, url = h.get("alias"), h.get("icon")

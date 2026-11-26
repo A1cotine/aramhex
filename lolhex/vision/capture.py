@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import threading
 
+import cv2
 import numpy as np
 
 from . import window
@@ -37,7 +38,7 @@ def grab(rect: Rect, mask: bool = True) -> np.ndarray:
     自动截图要看浮窗摆得对不对，用 mask=False。"""
     shot = _mss().grab({"left": rect.left, "top": rect.top, "width": rect.width, "height": rect.height})
     arr = np.asarray(shot)  # BGRA
-    img = np.ascontiguousarray(arr[:, :, :3])
+    img = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
     if mask:
         mask_drawn(img, rect, window.drawn_rects())
     return img

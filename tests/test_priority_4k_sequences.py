@@ -185,7 +185,7 @@ def test_4k_priority_scan_during_window_move_cannot_save_or_publish_old_position
     engine._on_offer(recovered)
     assert recovered.slots == ["0", "1", "2"]
     assert engine.state["offer"]["boxes"] == recovered.boxes
-    assert captures == [old_rect, new_rect]
+    assert captures == [detector.full_band_rect(old_rect), detector.full_band_rect(new_rect)]
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["size"] == [WIDTH, HEIGHT] and detector.calibration.valid()
     for box, expected_x in zip(recovered.boxes, CENTERS):
