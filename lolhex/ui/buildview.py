@@ -4,12 +4,11 @@
 from __future__ import annotations
 
 from html import escape
+from pathlib import Path
 from urllib.parse import quote, unquote
 
 GRAY = "#9aa8be"
 GOLD = "#e6c77c"
-SEP = "#687892"
-GREEN = "#5fd38d"
 
 
 def _pct(x) -> str:
@@ -27,8 +26,18 @@ def tooltip_from_href(href: str) -> str:
     return ""
 
 
+def _img_src(path: str) -> str:
+    """路径含 # / ? / % 时转为 file:// URI，防止 Qt 富文本按 URL 截断裂图。"""
+    if any(ch in path for ch in "#?%"):
+        p = Path(path)
+        if not p.is_absolute():
+            p = p.resolve()
+        return p.as_uri()
+    return path
+
+
 def _img(path: str, size: int, tip: str = "") -> str:
-    tag = f'<img src="{escape(path, quote=True)}" width="{size}" height="{size}" align="middle">'
+    tag = f'<img src="{escape(_img_src(path), quote=True)}" width="{size}" height="{size}" align="middle">'
     if tip:
         return f'<a href="tip:{quote(tip)}" style="text-decoration:none">{tag}</a>'
     return tag

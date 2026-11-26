@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import logging
+import math
 import time
 from collections import OrderedDict
 from html import escape
@@ -113,6 +115,12 @@ def _overlay_palette() -> QPalette:
         (QPalette.Text, "#eef2f8"),
         (QPalette.Button, "#162032"),
         (QPalette.ButtonText, "#e6ebf4"),
+        (QPalette.BrightText, "#f3ebd8"),
+        (QPalette.Light, "#243248"),
+        (QPalette.Midlight, "#1a2538"),
+        (QPalette.Mid, "#121a26"),
+        (QPalette.Dark, "#090d14"),
+        (QPalette.Shadow, "#05070c"),
         (QPalette.Highlight, "#36507a"),
         (QPalette.HighlightedText, "#ffffff"),
         (QPalette.Link, "#72b8ff"),
@@ -120,6 +128,17 @@ def _overlay_palette() -> QPalette:
         (QPalette.PlaceholderText, "#78879e"),
     ):
         p.setColor(role, QColor(color))
+    for role, color in (
+        (QPalette.WindowText, "#5b677a"),
+        (QPalette.Text, "#5b677a"),
+        (QPalette.ButtonText, "#5b677a"),
+        (QPalette.PlaceholderText, "#455164"),
+        (QPalette.Button, "#111620"),
+        (QPalette.Base, "#0c111a"),
+        (QPalette.Highlight, "#2a364a"),
+        (QPalette.HighlightedText, "#7a879b"),
+    ):
+        p.setColor(QPalette.Disabled, role, QColor(color))
     return p
 
 
@@ -201,8 +220,13 @@ class _Layer(QWidget):
             win.set_window_rect(hwnd, rect)
             actual = win.window_rect(hwnd) or rect
             if _overflow(actual, rect):
-                inner = win.Rect(rect.left, rect.top, rect.width - max(0, actual.right - rect.right),
-                                 rect.height - max(0, actual.bottom - rect.bottom))
+                dl = max(0, rect.left - actual.left)
+                dt = max(0, rect.top - actual.top)
+                dr = max(0, actual.right - rect.right)
+                db = max(0, actual.bottom - rect.bottom)
+                inner = win.Rect(rect.left + dl, rect.top + dt,
+                                 max(1, rect.width - dl - dr),
+                                 max(1, rect.height - dt - db))
                 win.set_window_rect(hwnd, inner)
                 actual = win.window_rect(hwnd) or inner
             self._fit = (rect, actual)
@@ -234,10 +258,17 @@ class BadgeLayer(_Layer):
         self.snapshot: dict = {}
         self.icons = None
         self._painted = None
-        self._f_big = QFont("Microsoft YaHei UI", 12, QFont.Bold)
-        self._f_small = QFont("Microsoft YaHei UI", 9)
-        self._f_small_bold = QFont("Microsoft YaHei UI", 9, QFont.DemiBold)
-        self._f_hint_title = QFont("Microsoft YaHei UI", 9, QFont.Bold)
+        self._f_big = QFont("Microsoft YaHei UI")
+        self._f_big.setPixelSize(16)
+        self._f_big.setBold(True)
+        self._f_small = QFont("Microsoft YaHei UI")
+        self._f_small.setPixelSize(12)
+        self._f_small_bold = QFont("Microsoft YaHei UI")
+        self._f_small_bold.setPixelSize(12)
+        self._f_small_bold.setWeight(QFont.DemiBold)
+        self._f_hint_title = QFont("Microsoft YaHei UI")
+        self._f_hint_title.setPixelSize(12)
+        self._f_hint_title.setBold(True)
         self._fm_cache: tuple[float, QFontMetrics, QFontMetrics] | None = None
         self._layout_cache = None
         self._fast_key = None
@@ -387,7 +418,6 @@ class BadgeLayer(_Layer):
         fm_big, fm_small = self._font_metrics()
         boxes = offer.get("boxes") or []
         known = [b for b in boxes if b]
-        best_evidence_fn = getattr(recommend, "best_evidence", None)
         items = []
         for r in ev["slots"]:
             i = r["index"]
@@ -437,8 +467,6 @@ class BadgeLayer(_Layer):
                 meta.insert(0, "未识别英雄 · 按全英雄数据")
             if meta:
                 lines.append(" · ".join(meta))
-            if callable(best_evidence_fn) and (evidence := best_evidence_fn(r, ev.get("sources") or {})):
-                lines.append(evidence)
             # 标题框只是标题文字那么宽（还没校准时）：字长的（尊我为王那句）按字撑开，不让底框比字窄
             w = max(170.0, x1 - x0, fm_big.horizontalAdvance(label) + 20,
                     max((fm_small.horizontalAdvance(ln) for ln in lines), default=0) + 16)
@@ -696,6 +724,12 @@ class ChampSelectLayer(_Layer):
         self.cs: dict | None = None
         self.show_win = True
         self._font_cache: dict[int, tuple[QFont, QFont, QFontMetrics, int]] = {}
+        self._painted_geo: tuple | None = None
+
+    def hideEvent(self, e):
+        self.cs = None
+        self._painted_geo = None
+        super().hideEvent(e)
 
     def _fonts_for(self, px: int) -> tuple[QFont, QFont, QFontMetrics, int]:
         entry = self._font_cache.get(px)
@@ -717,13 +751,16 @@ class ChampSelectLayer(_Layer):
         cs = snap.get("champ_select")
         if not cs or rect is None:
             self.cs = None
+            self._painted_geo = None
             self.hide()
             return
         show_win = snap.get("settings", {}).get("show_winrate", True)
         self._place(rect, hwnd)
-        if cs != self.cs or show_win != self.show_win:
+        geo = (self.origin.x(), self.origin.y(), round(self._scale(), 3), self.size())
+        if cs != self.cs or show_win != self.show_win or geo != self._painted_geo:
             self.show_win = show_win
             self.cs = copy.deepcopy(cs)
+            self._painted_geo = geo
             self.update()
 
     def paintEvent(self, _):
@@ -896,12 +933,25 @@ class ControlPanel(QWidget):
         "QLineEdit:focus{border-color:#c8aa6e}"
         "QPushButton{background:#162032;color:#e6ebf4;border:1px solid #2e405c;border-radius:6px;padding:3px 10px;font:12px 'Microsoft YaHei UI'}"
         "QPushButton:hover{border-color:#c8aa6e;color:#f0d68a;background:#1e2c44}"
+        "QPushButton:pressed{background:#101724;border-color:#f0d68a}"
+        "QPushButton:disabled{background:#111620;color:#5b677a;border-color:#1e2b3e}"
         "QPushButton#confirmBtn{background:#2c2313;color:#f0d68a;border:1px solid #c8aa6e;font-weight:600}"
         "QPushButton#confirmBtn:hover{background:#3e3119;border-color:#f0d68a;color:#fff3c7}"
+        "QPushButton#confirmBtn:pressed{background:#1e180d;border-color:#b08f52}"
+        "QPushButton#confirmBtn:disabled{background:#232018;color:#7e7054;border-color:#4b402a}"
         "QPushButton#chipBtn{background:rgba(200,170,110,0.12);color:#f0d68a;border:1px solid rgba(200,170,110,0.38);border-radius:10px;padding:2px 8px}"
         "QPushButton#chipBtn:hover{background:rgba(200,170,110,0.24);border-color:#f0d68a}"
+        "QPushButton#chipBtn:pressed{background:rgba(200,170,110,0.32);border-color:#b08f52}"
+        "QPushButton#chipBtn:disabled{background:#121822;color:#5b677a;border-color:#1e2b3e}"
         "QPushButton#bgBtn{background:rgba(16,23,36,0.82);color:#b2c2d9;border:1px solid #30425d;border-radius:6px;padding:2px 9px;font-size:11px}"
         "QPushButton#bgBtn:hover{border-color:#c8aa6e;color:#f0d68a}"
+        "QPushButton#bgBtn:pressed{background:#0e1521;border-color:#b08f52}"
+        "QPushButton#bgBtn:disabled{background:#111620;color:#5b677a;border-color:#1e2b3e}"
+        "QMenu{background:#0f1623;color:#eef2f8;border:1px solid #5e4c2e;padding:4px;font:12px 'Microsoft YaHei UI'}"
+        "QMenu::item{padding:5px 20px 5px 12px;border-radius:4px;color:#eef2f8}"
+        "QMenu::item:selected{background:rgba(200,170,110,0.22);color:#f0d68a}"
+        "QMenu::item:disabled{color:#5b677a;background:transparent}"
+        "QMenu::separator{height:1px;background:#1e2b3e;margin:4px 8px}"
         "QFrame#divider{background:#26364e;max-height:1px;min-height:1px}"
         + theme.SCROLLBAR_QSS
         + theme.TOOLTIP_QSS
@@ -940,6 +990,7 @@ class ControlPanel(QWidget):
         self._names = {}
         self._render_key = None
         self._body_place_key = None
+        self.on_quit = None
         pal = _overlay_palette()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -982,6 +1033,7 @@ class ControlPanel(QWidget):
         self.search.setPlaceholderText("搜英雄手动选择：提莫 / 提百万 / tm")
         self._completer_ready = False
         self.search.returnPressed.connect(self._search_pick)
+        self.search.textChanged.connect(self._on_search_changed)
         self.search.installEventFilter(self)
         self.body_win.installEventFilter(self)  # 打字中途详情失去前台
         self.confirm_hero = QPushButton("确认")
@@ -1110,11 +1162,48 @@ class ControlPanel(QWidget):
         super().resizeEvent(e)
         self._publish()
 
+    def _scale_for(self, rect=None) -> float:
+        """按目标游戏/客户端窗口所在显示器 DPI 获取缩放比例；不可用或返回异常时回退自身 DPR。"""
+        if win.IS_WINDOWS:
+            fn = getattr(win, "monitor_scale", None)
+            if callable(fn):
+                app = QGuiApplication.instance()
+                is_native = getattr(fn, "__module__", "") == win.__name__
+                if not (is_native and app is not None and app.platformName() != "windows"):
+                    val = None
+                    try:
+                        sig = inspect.signature(fn)
+                        params = [
+                            p for p in sig.parameters.values()
+                            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                        ]
+                        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+                        if len(params) >= 2:
+                            if "rect" in params[0].name.lower():
+                                val = fn(rect, self.target_hwnd)
+                            else:
+                                val = fn(self.target_hwnd, rect)
+                        elif len(params) == 1:
+                            if "hwnd" in params[0].name.lower():
+                                val = fn(self.target_hwnd) if self.target_hwnd else None
+                            else:
+                                val = fn(rect if rect is not None else self.target_hwnd)
+                        elif has_varargs:
+                            val = fn(rect if rect is not None else self.target_hwnd)
+                        else:
+                            val = fn()
+                    except Exception:
+                        val = None
+                    if (isinstance(val, (int, float)) and not isinstance(val, bool)
+                            and math.isfinite(val) and 0.5 <= val <= 5.0):
+                        return float(val)
+        return self.devicePixelRatioF() or 1.0
+
     def _publish(self) -> None:
         """图标和展开的详情登记成「自己画的」，识别截图时涂掉（详情里有英雄名、海克斯名）。"""
         if not self.isVisible():
             return
-        k = self.devicePixelRatioF() or 1.0
+        k = self._scale_for()
         rects = []
         for w in [self] + ([self.body_win] if self.body_win.isVisible() else []):
             r = win.window_rect(int(w.winId())) if win.IS_WINDOWS else None
@@ -1138,8 +1227,8 @@ class ControlPanel(QWidget):
         return win.Rect(round(avail.left() * k), round(avail.top() * k),
                         round(avail.width() * k), round(avail.height() * k))
 
-    def _fit_info_scroll_height(self, max_body_h: int) -> None:
-        """内容短时自适应高度无滚动条，超出可用高度时封顶滚动，保证底部背景按钮始终可见。"""
+    def _measure_body_parts(self) -> tuple[int, int]:
+        """估算除 info_scroll 外其它控件与边距总高度，以及 info 文本的自然高度（逻辑像素）。"""
         bl = self.body.layout()
         m = bl.contentsMargins()
         spacing = bl.spacing()
@@ -1175,7 +1264,11 @@ class ControlPanel(QWidget):
         info_h = self.info.heightForWidth(content_w) if self.info.hasHeightForWidth() else -1
         if info_h < 0:
             info_h = self.info.sizeHint().height()
-        info_h = max(20, info_h)
+        return other_h, max(20, info_h)
+
+    def _fit_info_scroll_height(self, max_body_h: int) -> None:
+        """内容短时自适应高度无滚动条，超出可用高度时封顶滚动，保证底部背景按钮始终可见。"""
+        other_h, info_h = self._measure_body_parts()
         max_info_h = max(60, max_body_h - other_h)
         target_h = max_info_h if info_h > max_info_h else info_h + 2
         if (self.info_scroll.minimumHeight() != target_h
@@ -1183,8 +1276,38 @@ class ControlPanel(QWidget):
                 or self.info_scroll.height() != target_h):
             self.info_scroll.setFixedHeight(target_h)
 
+    def _activate_and_size_body(self, max_body_h: int) -> tuple[int, int]:
+        """调整滚动区高度后显式激活两级布局并用激活后的真实 sizeHint/adjustSize 计算宽高，不硬截断底部按钮。"""
+        bw = self.body_win
+        self._fit_info_scroll_height(max_body_h)
+        if self.body.layout() is not None:
+            self.body.layout().activate()
+        if bw.layout() is not None:
+            bw.layout().activate()
+        bw.adjustSize()
+        hint = bw.sizeHint()
+        bw_w = hint.width() if hint.isValid() and hint.width() > 0 else bw.width()
+        bw_h = hint.height() if hint.isValid() and hint.height() > 0 else bw.height()
+        if bw_h > max_body_h and self.info_scroll.minimumHeight() > 60:
+            shrink = bw_h - max_body_h
+            new_info_h = max(60, self.info_scroll.minimumHeight() - shrink)
+            if new_info_h != self.info_scroll.minimumHeight():
+                self.info_scroll.setFixedHeight(new_info_h)
+                if self.body.layout() is not None:
+                    self.body.layout().activate()
+                if bw.layout() is not None:
+                    bw.layout().activate()
+                bw.adjustSize()
+                hint = bw.sizeHint()
+                bw_w = hint.width() if hint.isValid() and hint.width() > 0 else bw.width()
+                bw_h = hint.height() if hint.isValid() and hint.height() > 0 else bw.height()
+        bw_w = max(self.body.width(), bw_w)
+        if bw.width() != bw_w or bw.height() != bw_h:
+            bw.resize(bw_w, bw_h)
+        return bw_w, bw_h
+
     def _place_body(self) -> None:
-        """详情窗口贴在图标下面：浮窗在右上角时右边和图标对齐，在左上角时左边对齐；高缩放或靠边时夹紧到屏幕可用区域内。"""
+        """详情窗口贴在图标下方（下方空间不足且上方更充裕时自动向上弹出）；高缩放或靠边时夹紧到屏幕可用区域内。"""
         bw = self.body_win
         if not self.expanded or not self.isVisible():
             self._body_place_key = None
@@ -1194,8 +1317,8 @@ class ControlPanel(QWidget):
                 self._no_activate()
                 self._publish()
             return
-        k = self.devicePixelRatioF() or 1.0
         icon = win.window_rect(int(self.winId())) if win.IS_WINDOWS else None
+        k = self._scale_for(icon)
         content_sig = (
             self.hero_label.text(),
             tuple(self._cand_ids),
@@ -1207,32 +1330,51 @@ class ControlPanel(QWidget):
         )
         if icon:
             work_phys = self._available_work_physical(icon, k)
-            place_key = ("phys", content_sig, icon, work_phys, self.corner, round(k, 3))
-            if bw.isVisible() and place_key == self._body_place_key:
-                return
+            base_key = ("phys", content_sig, icon, work_phys, self.corner, round(k, 3))
+            hb = int(bw.winId())
+            if (bw.isVisible()
+                    and self._body_place_key is not None
+                    and self._body_place_key[0] == base_key):
+                expected_target, expected_size = self._body_place_key[1], self._body_place_key[2]
+                if win.window_rect(hb) == expected_target and bw.size() == expected_size:
+                    return
             gap_phys = round(4 * k)
-            top_phys = icon.top + icon.height + gap_phys
+            margin_phys = round(8 * k)
+            below_top = icon.top + icon.height + gap_phys
+            place_above = False
             if work_phys is not None:
-                if work_phys.top <= top_phys < work_phys.bottom:
-                    max_body_h_phys = max(round(180 * k), work_phys.bottom - top_phys - round(8 * k))
+                in_work_y = work_phys.top <= icon.top <= work_phys.bottom
+                if in_work_y:
+                    below_space = work_phys.bottom - below_top - margin_phys
+                    above_space = (icon.top - gap_phys) - work_phys.top - margin_phys
+                    other_h, info_h = self._measure_body_parts()
+                    natural_h_phys = round((other_h + info_h + 2) * k)
+                    if below_space < natural_h_phys and above_space > below_space:
+                        place_above = True
+                        max_body_h_phys = max(round(160 * k), above_space)
+                    else:
+                        max_body_h_phys = max(round(160 * k), below_space)
                 else:
-                    max_body_h_phys = max(round(180 * k), work_phys.height - round(16 * k))
+                    max_body_h_phys = max(round(160 * k), work_phys.height - 2 * margin_phys)
                 max_body_h = max(160, int(max_body_h_phys / k))
             else:
                 max_body_h = 900
-            self._fit_info_scroll_height(max_body_h)
-            bw.adjustSize()
-            hb = int(bw.winId())
-            w, h = round(bw.width() * k), min(round(bw.height() * k), round(max_body_h * k))
+            bw_w, bw_h = self._activate_and_size_body(max_body_h)
+            w, h = round(bw_w * k), round(bw_h * k)
             x = icon.left + icon.width - w if self.corner == "top-right" else icon.left
             if work_phys is not None and work_phys.width >= w:
                 icon_cx = icon.left + icon.width // 2
                 if work_phys.left <= icon_cx <= work_phys.right:
                     x = max(work_phys.left, min(x, work_phys.right - w))
-            y = top_phys
-            if work_phys is not None and work_phys.top <= icon.top <= work_phys.bottom:
-                if y + h > work_phys.bottom:
-                    y = max(work_phys.top, work_phys.bottom - h)
+            if place_above:
+                y = icon.top - gap_phys - h
+                if work_phys is not None and y < work_phys.top:
+                    y = work_phys.top
+            else:
+                y = below_top
+                if work_phys is not None and work_phys.top <= icon.top <= work_phys.bottom:
+                    if y + h > work_phys.bottom:
+                        y = max(work_phys.top, work_phys.bottom - h)
             target = win.Rect(x, y, w, h)
             if win.window_rect(hb) != target:
                 win.set_window_rect(hb, target)  # 还没显示时先摆好再显示，不会在别处闪一下
@@ -1243,37 +1385,58 @@ class ControlPanel(QWidget):
                 if win.window_rect(hb) != target:  # Qt 显示时按它记的位置又挪了：摆回来
                     log.debug("浮窗详情：显示后位置 %s，应为 %s", _rect_text(win.window_rect(hb)), _rect_text(target))
                     win.set_window_rect(hb, target)
-            self._body_place_key = place_key
+            self._body_place_key = (base_key, target, bw.size())
         else:
             avail = self._available_work_logical()
             self_geo = self.geometry()
-            place_key = ("qt", content_sig, self_geo, avail, self.corner)
-            if bw.isVisible() and place_key == self._body_place_key:
-                return
-            top_y = self.y() + self.height() + 4
+            base_key = ("qt", content_sig, self_geo, avail, self.corner)
+            if (bw.isVisible()
+                    and self._body_place_key is not None
+                    and self._body_place_key[0] == base_key):
+                if bw.geometry() == self._body_place_key[1]:
+                    return
+            gap, margin = 4, 8
+            below_top = self.y() + self.height() + gap
+            place_above = False
             if avail is not None:
-                if avail.top() <= top_y < avail.bottom():
-                    max_body_h = max(160, avail.bottom() - top_y - 8)
+                avail_bottom = avail.top() + avail.height()
+                avail_right = avail.left() + avail.width()
+                in_work_y = avail.top() <= self.y() <= avail_bottom
+                if in_work_y:
+                    below_space = avail_bottom - below_top - margin
+                    above_space = (self.y() - gap) - avail.top() - margin
+                    other_h, info_h = self._measure_body_parts()
+                    natural_h = other_h + info_h + 2
+                    if below_space < natural_h and above_space > below_space:
+                        place_above = True
+                        max_body_h = max(160, above_space)
+                    else:
+                        max_body_h = max(160, below_space)
                 else:
-                    max_body_h = max(160, avail.height() - 16)
+                    max_body_h = max(160, avail.height() - 2 * margin)
             else:
+                avail_bottom = avail_right = None
+                in_work_y = False
                 max_body_h = 900
-            self._fit_info_scroll_height(max_body_h)
-            bw.adjustSize()
-            x = self.x() + self.width() - bw.width() if self.corner == "top-right" else self.x()
-            y = top_y
-            if avail is not None and avail.width() >= bw.width():
+            bw_w, bw_h = self._activate_and_size_body(max_body_h)
+            x = self.x() + self.width() - bw_w if self.corner == "top-right" else self.x()
+            if avail is not None and avail.width() >= bw_w:
                 icon_cx = self.x() + self.width() // 2
-                if avail.left() <= icon_cx <= avail.right():
-                    x = max(avail.left(), min(x, avail.right() - bw.width() + 1))
-            if avail is not None and avail.top() <= self.y() <= avail.bottom():
-                if y + bw.height() > avail.bottom() + 1:
-                    y = max(avail.top(), avail.bottom() - bw.height() + 1)
+                if avail.left() <= icon_cx <= avail_right:
+                    x = max(avail.left(), min(x, avail_right - bw_w))
+            if place_above:
+                y = self.y() - gap - bw_h
+                if avail is not None and y < avail.top():
+                    y = avail.top()
+            else:
+                y = below_top
+                if avail is not None and in_work_y and y + bw_h > avail_bottom:
+                    y = max(avail.top(), avail_bottom - bw_h)
             if bw.pos() != QPoint(x, y):
                 bw.move(x, y)
             if not bw.isVisible():
                 bw.show()
-            self._body_place_key = place_key
+            self._body_place_key = (base_key, QRect(x, y, bw.width(), bw.height()))
         self._publish()
 
     def toggle(self):
@@ -1354,6 +1517,11 @@ class ControlPanel(QWidget):
         self.search.setCompleter(comp)
         self._completer_ready = True
 
+    def _on_search_changed(self, text: str) -> None:
+        if not text.strip() and not self.search_feedback.isHidden():
+            self.search_feedback.hide()
+            self._place_body()
+
     def _completer_pick(self, text):
         comp = self.search.completer()
         if comp is not None and comp.popup() is not None:
@@ -1363,7 +1531,9 @@ class ControlPanel(QWidget):
         if hid:
             self.engine.set_hero(hid)
             self.search.clear()
-            self.search_feedback.hide()
+            if not self.search_feedback.isHidden():
+                self.search_feedback.hide()
+                self._place_body()
             self.give_back_focus()
 
     def _search_pick(self):
@@ -1377,11 +1547,15 @@ class ControlPanel(QWidget):
         t = self.search.text().strip()
         hid = self.engine.store.resolve_hero(self._names.get(t, t)) if t else None
         if not hid:
-            self.search_feedback.show()
+            if self.search_feedback.isHidden():
+                self.search_feedback.show()
+                self._place_body()
             return
         self.engine.set_hero(hid)
         self.search.clear()
-        self.search_feedback.hide()
+        if not self.search_feedback.isHidden():
+            self.search_feedback.hide()
+            self._place_body()
         self.give_back_focus()
 
     def _hover_link(self, href: str) -> None:
@@ -1398,8 +1572,12 @@ class ControlPanel(QWidget):
             self.engine.rescan()
             self.give_back_focus()
         elif href == "quit":
-            from .mainwindow import quit_app
-            quit_app(self.engine)
+            cb = getattr(self, "on_quit", None)
+            if callable(cb):
+                cb()
+            else:
+                from .mainwindow import quit_app
+                quit_app(self.engine)
 
     def set_bg(self, level: str, shown: bool = True) -> None:
         """详情的背景（见 Overlay.apply_bg）。shown：详情里显示「背景」按钮。"""
@@ -1443,7 +1621,7 @@ class ControlPanel(QWidget):
             return False
         if self.expanded or (snap.get("offer") and snap.get("evaluation")) or self.pinned():
             return True
-        k = self.devicePixelRatioF() or 1.0
+        k = self._scale_for(rect)
         size, pad = round(GAME_BUTTON * k), round(REVEAL_PAD * k)
         x, y = self._game_position(rect, size, k)
         if win.IS_WINDOWS:
@@ -1461,7 +1639,7 @@ class ControlPanel(QWidget):
         图标放在头像右边「在线」那一行、铃铛左边，大小跟着客户端窗口走；进游戏后和以前一样贴在右上角。"""
         self._sync_no_activate()
         badge = client_badge(rect) if in_client and rect is not None and self.corner == "top-right" else None
-        k = self.devicePixelRatioF() or 1.0
+        k = self._scale_for(rect)
         btn_changed = self._set_btn_size(max(20, round(badge[2] / k)) if badge else GAME_BUTTON)
         if btn_changed or self.size() != self.sizeHint():
             self.adjustSize()
@@ -1520,6 +1698,8 @@ class ControlPanel(QWidget):
             b.clicked.connect(lambda _=False, hid=c.get("id"): (self.engine.set_hero(hid), self.give_back_focus()))
             self.cands.addWidget(b)
         self.cands.addStretch(1)
+        if self.expanded and self.isVisible():
+            self._place_body()
 
     def pinned(self) -> bool:
         """对局开始到第一次海克斯选完（再过半秒）：按钮固定显示。"""
@@ -1586,6 +1766,8 @@ class ControlPanel(QWidget):
         on_demand = settings.get("overlay_on_demand", False) is True
         h = snap.get("hero")
         d = self.engine.hero_panel(hid) if hid else None
+        b = self.engine.hero_brief(hid) if (h and hid) else {}
+        brief_key = (b.get("grade"), b.get("rank"), b.get("total")) if h else None
         dd = snap.get("data", {})
         status_html = data_status_html(dd)
         icons_ver = getattr(self.engine.icons, "version", None) if self.engine.icons is not None else None
@@ -1596,7 +1778,8 @@ class ControlPanel(QWidget):
         render_key = (
             hid,
             (h.get("name"), h.get("nick")) if isinstance(h, dict) else h,
-            (d.get("date"), d.get("data_revision"), d.get("official_revision"), d.get("official_origin")) if d else None,
+            (id(d), d.get("date"), d.get("data_revision"), d.get("official_revision"), d.get("official_origin")) if d else None,
+            brief_key,
             icons_ver,
             dd.get("band_effective"),
             show_win,
@@ -1612,9 +1795,9 @@ class ControlPanel(QWidget):
         if render_key == self._render_key:
             return
 
+        body_changed = False
         if h:
             r = (d or {}).get("rank") or {}
-            b = self.engine.hero_brief(hid)
             grade_hex = {"S": "#f0d68a", "A": "#5fd38d", "B": "#62a8ff", "C": "#b8c4d6", "D": "#ff7a6b"}
             sep = " <span style='color:#44546d'>·</span> "
             rating = []
@@ -1632,6 +1815,7 @@ class ControlPanel(QWidget):
             hero_html = self._with_hide_hint(None, None, snap)
         if self.hero_label.text() != hero_html:
             self.hero_label.setText(hero_html)
+            body_changed = True
 
         parts = []
         if cs and (cs.get("bench") or cs.get("cards")):
@@ -1664,10 +1848,12 @@ class ControlPanel(QWidget):
         html = "".join(f"<div style='margin:3px 0'>{p}</div>" for p in parts)
         # buildview.lines 首次解包内置图标会同步推进 icons.version，当次已包含新图标路径，缓存键取最新 version
         after_icons_ver = getattr(self.engine.icons, "version", None) if self.engine.icons is not None else None
-        self._render_key = copy.deepcopy((*render_key[:3], after_icons_ver, *render_key[4:]))
+        self._render_key = copy.deepcopy((*render_key[:4], after_icons_ver, *render_key[5:]))
         if self.info.text() != html:
             self.info.setText(html)
-            self._place_body()  # 详情变高：往下长，位置不变
+            body_changed = True
+        if body_changed:
+            self._place_body()  # 标题、候选或详情内容变化：同步重算尺寸与位置
 
     HIDE_HINT = "收起后按钮隐藏，鼠标移过来浮现 ↗"
     HIDE_HINT_LEFT = "收起后按钮隐藏，鼠标移到左上角浮现"
@@ -1922,19 +2108,15 @@ def run(make_engine, minimized: bool = False) -> int:
         tray.showMessage("海克斯大乱斗助手", note, app_icon(), 8000)
     ov.notify = lambda text: tray.showMessage("海克斯大乱斗助手", text, app_icon(), 12000)
     if not engine.settings.seen_welcome:
-        def welcome():
-            engine.settings.seen_welcome = True
-            engine.settings.save()
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.information(main_win, "使用前", "请在游戏内设置-窗口模式中选择无边框/窗口。\n\n"
-                                    "全屏模式下截不到画面，识别不了。")
-        QTimer.singleShot(1200, welcome)
+        main_win.schedule_welcome()
     failed = patch.take_failure()
     if failed:
         incomplete = patch.rollback_incomplete()
         log.warning("上次更新没装上%s：%s", "，旧文件没有全部还原" if incomplete else "", failed)
+        from .. import official
+        where = "官网" if official.available() else "下载页"
         tray.showMessage("海克斯大乱斗助手",
-                         "上次更新没有装上，也没能完全恢复原版本。请到官网重新下载安装。" if incomplete
+                         f"上次更新没有装上，也没能完全恢复原版本。请到{where}重新下载安装。" if incomplete
                          else "上次更新没有装上，已恢复原版本。打开主界面点「立即更新」再试一次。",
                          app_icon(), 10000)
     main_win.check_update()

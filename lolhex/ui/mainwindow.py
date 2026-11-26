@@ -17,7 +17,7 @@ from importlib import resources
 
 from PySide6.QtCore import QModelIndex, QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
                                QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QScrollArea,
                                QPushButton, QSizePolicy, QSystemTrayIcon, QTabWidget, QToolTip, QVBoxLayout, QWidget)
 
@@ -176,6 +176,42 @@ def hard_exit_later(seconds: float = 5.0, reason: str = "退出超时，强制�
 
 
 QUIT_TIMEOUT_S = 3.0
+_DETACHED_THREADS: list = []  # 退出时仍在运行的 QThread 脱离主窗口后暂存于此，避免未结束前被析构触发 Qt Abort
+
+
+def _detach_worker(worker) -> None:
+    if worker is None:
+        return
+    try:
+        worker.blockSignals(True)
+    except Exception:
+        pass
+    try:
+        worker.disconnect()
+    except Exception:
+        pass
+    try:
+        if hasattr(worker, "setParent"):
+            worker.setParent(None)
+    except Exception:
+        pass
+    try:
+        if hasattr(worker, "isRunning") and worker.isRunning():
+            _DETACHED_THREADS.append(worker)
+            if hasattr(worker, "finished"):
+                worker.blockSignals(False)
+
+                def _release(w=worker):
+                    if w in _DETACHED_THREADS:
+                        _DETACHED_THREADS.remove(w)
+                    if hasattr(w, "deleteLater"):
+                        w.deleteLater()
+
+                worker.finished.connect(_release)
+        elif hasattr(worker, "deleteLater"):
+            worker.deleteLater()
+    except Exception:
+        pass
 
 
 def quit_app(engine) -> None:
@@ -334,7 +370,8 @@ class MainWindow(QMainWindow):
         head.addWidget(self.btn_comm)
         self.btn_dash = theme.mark(QPushButton("帮助"), ghost=True)
         self.btn_dash.setCursor(Qt.PointingHandCursor)
-        self.btn_dash.clicked.connect(lambda: webbrowser.open(cloud.help_page()))
+        self.btn_dash.setToolTip("查看官网使用指南与常见问题" if official.available() else "查看本地使用指南与快捷说明")
+        self.btn_dash.clicked.connect(self._open_help)
         head.addWidget(self.btn_dash)
         self._show_primary()
         lay.addLayout(head)
@@ -364,6 +401,8 @@ class MainWindow(QMainWindow):
         # 提示和弹窗都不在对局中出现（会抢游戏的焦点）：对局中先攒着，回到游戏外再出
         self._deferred_cloud: dict | None = None
         self._popup_open = False  # 有提醒类弹窗开着（不叠第二个）
+        self._pending_welcome = False
+        self._welcome_timer: QTimer | None = None
         self._deferred_toast: str | None = None
         self._deferred_toasts: list[str] = []
         self._shown_note = None
@@ -373,7 +412,8 @@ class MainWindow(QMainWindow):
         self._notify_timer.start(3000)
 
         self.status = QLabel()
-        self.status.setWordWrap(False)  # 内容自带 <br> 换行；自动换行会让高度算不准被压扁
+        self.status.setWordWrap(True)
+        self.status.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         self.status.setTextFormat(Qt.RichText)
         sc = _card("statusCard")
         scl = _card_layout(sc)
@@ -631,11 +671,17 @@ class MainWindow(QMainWindow):
         # 我的水平：和上面的设置项排成一样的一行
         rrow = QHBoxLayout()
         rrow.setSpacing(8)
+        rank_online = official.available()
         self.rank_input = QLineEdit(s.riot_id)
         self.rank_input.setPlaceholderText("名字#编号")
         self.rank_input.returnPressed.connect(self._query_rank)
-        self.btn_rank = theme.mark(QPushButton("查询"), primary=True)
-        self.btn_rank.setCursor(Qt.PointingHandCursor)
+        self.btn_rank = QPushButton("查询")
+        if rank_online:
+            theme.mark(self.btn_rank, primary=True)
+            self.btn_rank.setCursor(Qt.PointingHandCursor)
+        else:
+            self.rank_input.setEnabled(False)
+            self.btn_rank.setEnabled(False)
         self.btn_rank.setMinimumWidth(90)
         self.btn_rank.clicked.connect(self._query_rank)
         rrow.addWidget(self.rank_input, 1)
@@ -708,7 +754,12 @@ class MainWindow(QMainWindow):
 
     def _show_rank(self, res: dict):
         text = rank.describe(res)
-        self.rank_result.setText(text or "<span style='color:#9aa8be'>填自己的「名字#编号」，查区内排名，自动选对应分段</span>")
+        if not text:
+            if official.available():
+                text = "<span style='color:#9aa8be'>填自己的「名字#编号」，查区内排名，自动选对应分段</span>"
+            else:
+                text = "<span style='color:#9aa8be'>开源自构建版本不含在线查分服务，请在上方「分段」下拉框手动选择参考分段</span>"
+        self.rank_result.setText(text)
         r = (res or {}).get("results") or []
         if hasattr(self, "my_rank_label"):
             label = f"你：{r[0]['band_name']}（前 {rank.top_pct(r[0]['top'])}）" if r else ""
@@ -725,6 +776,8 @@ class MainWindow(QMainWindow):
 
     def _query_rank(self, silent: bool = False):
         if self._rank_worker and self._rank_worker.isRunning():
+            if not silent:
+                self.rank_result.setText("<span style='color:#f0d68a'>正在后台查询中，请稍候…</span>")
             return
         rid = self.rank_input.text().strip()
         if not silent:
@@ -733,7 +786,9 @@ class MainWindow(QMainWindow):
         self._rank_worker = RankWorker(rid, self)
         self._rank_worker.done.connect(lambda res: self._rank_done(rid, res, silent))
         self._rank_worker.failed.connect(lambda msg: self._rank_failed(msg, silent))
-        self._rank_worker.finished.connect(lambda: (self.btn_rank.setEnabled(True), self.btn_rank.setText("查询")))
+        self._rank_worker.finished.connect(
+            lambda: (self.btn_rank.setEnabled(official.available()), self.btn_rank.setText("查询"))
+        )
         self._retire_when_done("_rank_worker", self._rank_worker)
         self._rank_worker.start()
 
@@ -772,6 +827,8 @@ class MainWindow(QMainWindow):
 
     def refresh_rank_if_stale(self):
         """启动时：上次查分超过 7 天就悄悄再查一次（不改你选的分段）。"""
+        if not official.available():
+            return
         import time
         s = self.engine.settings
         if s.riot_id and time.time() - float((s.my_rank or {}).get("queried_at") or 0) > 7 * 86400:
@@ -808,6 +865,95 @@ class MainWindow(QMainWindow):
         if p:
             webbrowser.open(p["url"])
 
+    def _build_help_dialog(self) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("使用帮助")
+        dlg.setWindowIcon(app_icon())
+        dlg.resize(480, 380)
+        dlg.setMinimumSize(380, 280)
+        root = QVBoxLayout(dlg)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        head = QLabel("<b style='font-size:16px;color:#f3ebd8'>AramHex 快速使用指南</b> "
+                      f"<span style='color:#c8aa6e'>v{escape(str(__version__))}</span>")
+        head.setTextFormat(Qt.RichText)
+        root.addWidget(head)
+
+        body = _page()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 4, 0)
+        bl.setSpacing(8)
+        items = (
+            ("1. 窗口模式设置（必看）",
+             "请先在游戏内「设置 → 视频 → 窗口模式」选择 <b style='color:#f0d68a'>无边框</b> 或 "
+             "<b style='color:#f0d68a'>窗口化</b>；全屏模式下系统无法截取画面，海克斯无法识别。"),
+            ("2. 游戏内浮窗呼出与收起",
+             "选英雄界面会自动展开浮窗；进入对局且完成第一次海克斯选择后，按钮会自动隐藏。"
+             "将鼠标移至右上角（或设置中选择的左上角）原位置附近即可重新浮现，点击展开详情并可切换背景透明度。"),
+            ("3. 手动选择英雄",
+             "若中途启动或未识别到英雄，可在主界面或浮窗搜索框输入英雄名、外号或拼音缩写"
+             "（如「提莫 / 提百万 / tm」），或点击候选标签快速切换。"),
+            ("4. 参考分段切换",
+             "开源自构建版本不含在线查分服务，可在上方「分段」下拉框手动切换全体、中分、前 5% 等参考分段；"
+             "点击设置页「检查更新」仍可手动同步最新公开统计数据。"),
+        )
+        for title, desc in items:
+            card = _card("helpCard")
+            cl = _card_layout(card)
+            t = QLabel(f"<b style='color:#f0d68a'>{escape(title)}</b>")
+            t.setTextFormat(Qt.RichText)
+            d = QLabel(desc)
+            d.setTextFormat(Qt.RichText)
+            d.setWordWrap(True)
+            cl.addWidget(t)
+            cl.addWidget(d)
+            bl.addWidget(card)
+        bl.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidget(body)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        root.addWidget(scroll, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        b_gh = QPushButton("前往 GitHub")
+        b_gh.setCursor(Qt.PointingHandCursor)
+        b_gh.clicked.connect(lambda: webbrowser.open(HOMEPAGE))
+        b_close = QPushButton("关闭")
+        b_close.setCursor(Qt.PointingHandCursor)
+        b_close.setDefault(True)
+        b_close.clicked.connect(dlg.accept)
+        btns.addWidget(b_gh)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        root.addLayout(btns)
+        return dlg
+
+    def _open_help(self):
+        if official.available():
+            webbrowser.open(cloud.help_page())
+            return
+        self._popup_open = True
+        try:
+            dlg = self._build_help_dialog()
+            dlg.exec()
+        finally:
+            self._popup_open = False
+
+    def schedule_welcome(self, delay_ms: int = 1200) -> None:
+        """首次欢迎弹窗并入空闲队列：不在游戏/选人/最小化或有其他弹窗时抢焦点。"""
+        if self.engine.settings.seen_welcome:
+            return
+        self._pending_welcome = True
+        if self._welcome_timer is None:
+            self._welcome_timer = QTimer(self)
+            self._welcome_timer.setSingleShot(True)
+            self._welcome_timer.timeout.connect(self._notify_tick)
+        self._welcome_timer.start(delay_ms)
+
     def _in_game(self) -> bool:
         return self.engine.snapshot().get("phase") == "ingame"
 
@@ -829,10 +975,30 @@ class MainWindow(QMainWindow):
             tray.showMessage("海克斯大乱斗助手", text, app_icon(), 6000)
 
     def _notify_tick(self):
-        """游戏外才出：攒下的公告/新版本提示、数据已更新的提示、关了自动更新时的「是否更新」。
+        """游戏外才出：攒下的公告/新版本提示、首次欢迎提示、数据已更新的提示、关了自动更新时的「是否更新」。
         弹窗还要避开选英雄；已经有弹窗开着时不再叠一个（计时器在弹窗打开期间也会跑）。"""
         if self._in_game() or self._modal_open():
             return
+        if (getattr(self, "_pending_welcome", False)
+                and not self._busy()
+                and not self._modal_open()
+                and self.isVisible()
+                and not self.isMinimized()):
+            self._pending_welcome = False
+            s = self.engine.settings
+            if not s.seen_welcome:
+                s.seen_welcome = True
+                s.save()
+                self._popup_open = True
+                try:
+                    QMessageBox.information(
+                        self, "使用前",
+                        "请在游戏内设置-窗口模式中选择无边框/窗口。\n\n"
+                        "全屏模式下截不到画面，识别不了。",
+                    )
+                finally:
+                    self._popup_open = False
+                return
         if self._deferred_cloud is not None and not self._busy():
             cfg, self._deferred_cloud = self._deferred_cloud, None
             if hasattr(self, "_cloud_popups"):
@@ -1020,8 +1186,15 @@ class MainWindow(QMainWindow):
                     links = {k: str(raw[k]) for k in ("setup", "portable") if isinstance(raw, dict) and raw.get(k)}
                     self._offer_manual("", links)
 
+    def _restore_hotkey_input(self) -> None:
+        old = self.set_hotkey.blockSignals(True)
+        try:
+            self.set_hotkey.setKeySequence(QKeySequence(self.engine.settings.overlay_hotkey))
+        finally:
+            self.set_hotkey.blockSignals(old)
+
     def _hotkey_edited(self, seq) -> None:
-        """录完一个组合键（或点了清空）马上生效。不能用的键（单按、被占用）不改原来的设置，下面一行说明原因。"""
+        """录完一个组合键（或点了清空）马上生效。不能用的键（单按、被占用）不改原来的设置，恢复输入框并说明原因。"""
         from .hotkey import parse_shortcut
         s = self.engine.settings
         text = seq.toString(QKeySequence.PortableText)
@@ -1029,11 +1202,13 @@ class MainWindow(QMainWindow):
             parse_shortcut(text)
         except ValueError as exc:
             self.hotkey_status.setText(f"<span style='color:#ff7a6b'>{escape(str(exc))}</span>")
+            self._restore_hotkey_input()
             return
         hotkey_service = getattr(self.overlay, "hotkey", None)
         error = hotkey_service.validate(text) if hotkey_service else ""
         if error:
             self.hotkey_status.setText(f"<span style='color:#ff7a6b'>{escape(error)}</span>")
+            self._restore_hotkey_input()
             return
         if text == s.overlay_hotkey:
             return
@@ -1127,6 +1302,8 @@ class MainWindow(QMainWindow):
         """启动、再次打开助手时各查一次，平时按云控 update.check_minutes 查（默认 3 小时）；
         只提示，用户点了「立即更新」才下载安装。正在查或正在下载时跳过。
         manual=True 是设置页「检查更新」按钮：结果（最新 / 有新版本 / 失败）都弹窗告诉用户。"""
+        if not manual and not official.updatable() and not official.available():
+            return
         if self._worker and self._worker.isRunning():
             if manual:
                 QMessageBox.information(self, "检查更新", "正在检查或下载更新，请稍候。")
@@ -1156,8 +1333,20 @@ class MainWindow(QMainWindow):
             self._shown_note = (getattr(st, "data_note", None) or {}).get("id")
         ds = st.dataset
         tail = f"（{ds.patch} 版本，截至 {str(ds.snapshot_at)[5:10]}）" if ds else ""
+        deferred = getattr(st, "sync_deferred_reason", None)
+        deferred_map = {
+            "hold": "正在对局中，统计数据同步已推迟到打完本局。",
+            "in_game": "正在对局中，统计数据同步已推迟到打完本局。",
+            "ingame": "正在对局中，统计数据同步已推迟到打完本局。",
+            "busy": "后台正在同步统计数据，请稍后再试。",
+            "locked": "后台正在同步统计数据，请稍后再试。",
+            "running": "后台正在同步统计数据，请稍后再试。",
+        }
         if changed:
             msg = f"统计数据已更新{tail}。"
+        elif deferred:
+            key = str(deferred).strip()
+            msg = deferred_map.get(key.lower(), key if key.endswith(("。", "！", "!")) else key + "。")
         elif st.sync_error:
             msg = "统计数据这次没连上，稍后会自动再试。"
         else:
@@ -1178,8 +1367,12 @@ class MainWindow(QMainWindow):
         return f"\n{msg}" if msg else ""
 
     def _check_failed(self, msg: str):
-        logging.getLogger(__name__).warning("检查更新失败：%s", msg)
         own_build = not official.updatable()  # 自己打的包不自动更新，不是失败
+        logger = logging.getLogger(__name__)
+        if own_build:
+            logger.info("跳过自动更新（非官方安装包）：%s", msg)
+        else:
+            logger.warning("检查更新失败：%s", msg)
         box = QMessageBox(QMessageBox.Information if own_build else QMessageBox.Warning, "检查更新",
                           ("这不是官方安装包，不会自动更新。" if own_build else "检查更新失败，请稍后再试。")
                           + self._data_line(), parent=self)
@@ -1274,7 +1467,7 @@ class MainWindow(QMainWindow):
         hard_exit_later()
 
     def _offer_manual(self, reason: str, links: dict | None = None):
-        """更新没能在软件里完成：提示原因，按钮直接打开网盘下载（链接从官网读，每次发版会换）或官网下载区。"""
+        """更新没能在软件里完成：提示原因，按钮直接打开网盘下载（有链接时）或官网下载/下载页。"""
         self.update_progress.hide()
         self.btn_update.setEnabled(True)
         self.btn_update.setText("重试更新")
@@ -1282,14 +1475,16 @@ class MainWindow(QMainWindow):
         pan = links.get("portable" if is_portable() else "setup")
         instructions = ("请下载便携版，解压到新目录；退出旧助手后，将旧目录的 userdata 文件夹复制到新目录以保留设置。"
                         if is_portable() else "请下载新版本，直接覆盖安装，设置会保留。")
-        box = QMessageBox(QMessageBox.Information, "更新", f"{reason}\n{instructions}", parent=self)
-        b_pan = box.addButton("网盘下载", QMessageBox.AcceptRole)
-        b_site = box.addButton("官网下载" if official.available() else "下载页", QMessageBox.ActionRole)
+        text = f"{reason}\n{instructions}" if reason else instructions
+        box = QMessageBox(QMessageBox.Information, "更新", text, parent=self)
+        b_pan = box.addButton("网盘下载", QMessageBox.AcceptRole) if pan else None
+        b_site = box.addButton("官网下载" if official.available() else "下载页",
+                               QMessageBox.ActionRole if b_pan is not None else QMessageBox.AcceptRole)
         box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(b_pan)
+        box.setDefaultButton(b_pan or b_site)
         box.exec()
-        if box.clickedButton() is b_pan:
-            webbrowser.open(pan or update.download_page())
+        if b_pan is not None and box.clickedButton() is b_pan:
+            webbrowser.open(pan)
         elif box.clickedButton() is b_site:
             webbrowser.open(update.download_page())
 
@@ -1312,7 +1507,6 @@ class MainWindow(QMainWindow):
             return
         comp, self._names = hero_completer(self.engine.store, self)
         comp.activated.connect(self._completer_pick)
-        comp.popup().setObjectName("heroPopup")
         self.search.setCompleter(comp)
 
     def _completer_pick(self, text: str) -> None:
@@ -1405,9 +1599,9 @@ class MainWindow(QMainWindow):
         h, hid = snap.get("hero"), snap.get("hero_id")
         show_win = snap.get("settings", {}).get("show_winrate", True)
         d = self.engine.hero_panel(hid) if hid else None
+        b = self.engine.hero_brief(hid) if (h and hid) else {}
         if h:
             r = (d or {}).get("rank") or {}
-            b = self.engine.hero_brief(hid)
             rating = []
             if b.get("grade"):
                 gcol = GRADE_HEX.get(b["grade"], "#eef2f8")
@@ -1434,8 +1628,9 @@ class MainWindow(QMainWindow):
             self.cs_label.hide()
         self._set_candidates(snap.get("candidates") or [])
 
-        key = (hid, d.get("date"), d.get("data_revision"), d.get("official_revision"),
-               d.get("official_origin"), self.engine.icons.version, dd.get("band_effective"), show_win) if d else None
+        brief_key = (b.get("grade"), b.get("rank"), b.get("total")) if h else None
+        key = (hid, id(d), d.get("date"), d.get("data_revision"), d.get("official_revision"),
+               d.get("official_origin"), self.engine.icons.version, dd.get("band_effective"), show_win, brief_key) if d else None
         if d and self._panel_hero != key:
             self._panel_hero = key
             self._set_html(self.tab_hero, self._hero_html(d, show_win))
@@ -1591,8 +1786,28 @@ class MainWindow(QMainWindow):
         self.activateWindow()
         self.refresh()
 
+    def shutdown(self) -> None:
+        """退出前停掉全部定时器并脱离仍在运行的后台线程，防止 Qt 析构 Abort。"""
+        for t in self.findChildren(QTimer):
+            try:
+                t.stop()
+            except RuntimeError:
+                pass
+        for name in ("timer", "_update_timer", "_notify_timer", "_saved_timer", "_welcome_timer"):
+            t = getattr(self, name, None)
+            if t is not None:
+                try:
+                    t.stop()
+                except RuntimeError:
+                    pass
+        for attr in ("_worker", "_rank_worker"):
+            w = getattr(self, attr, None)
+            setattr(self, attr, None)
+            _detach_worker(w)
+
     def closeEvent(self, e):
         if QApplication.instance().property("quitting"):
+            self.shutdown()
             e.accept()
             return
         e.ignore()
@@ -1609,6 +1824,9 @@ class Tray(QSystemTrayIcon):
     def __init__(self, engine, window: MainWindow, overlay):
         super().__init__(app_icon())
         self.engine, self.window, self.overlay = engine, window, overlay
+        panel = getattr(overlay, "panel", None)
+        if panel is not None:
+            panel.on_quit = self.quit
         self._last_tip = f"海克斯大乱斗助手 v{__version__}"
         self.setToolTip(self._last_tip)
         m = QMenu()
@@ -1670,6 +1888,8 @@ class Tray(QSystemTrayIcon):
         self.timer.stop()
         self.hide()
         self._cleanup_menu()
+        if getattr(self, "window", None) is not None and hasattr(self.window, "shutdown"):
+            self.window.shutdown()
         if getattr(self, "overlay", None) is not None and hasattr(self.overlay, "close"):
             self.overlay.close()
         quit_app(self.engine)

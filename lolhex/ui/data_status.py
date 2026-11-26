@@ -1,6 +1,26 @@
 """数据来源一行字（主窗口和浮窗共用），文字都已转义。"""
 from datetime import datetime, timedelta, timezone
 from html import escape
+import re
+
+_PATCH_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)")
+
+
+def _patch_tuple(value) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    m = _PATCH_RE.match(str(value).strip())
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _patch_newer(game_patch, dataset_patch) -> bool:
+    gv, dv = _patch_tuple(game_patch), _patch_tuple(dataset_patch)
+    if gv is None or dv is None:
+        return False
+    n = max(len(gv), len(dv))
+    return gv + (0,) * (n - len(gv)) > dv + (0,) * (n - len(dv))
 
 
 def _bjt(value, fmt="%m-%d"):
@@ -24,7 +44,7 @@ def data_status_html(d):
         day = _bjt(d.get("dataset_snapshot"))
         if day:
             parts.append(f"截至 {day}")
-        if d.get("patch") and d.get("dataset_patch") and d["patch"] != d["dataset_patch"]:
+        if _patch_newer(d.get("patch"), d.get("dataset_patch")):
             parts.append(f"游戏已更新到 {d['patch']}，统计数据还没更新")
     if d.get("event_fallback") and d.get("event_label"):
         parts.append(f"{d['event_label']}的数据还没出，先用常规")

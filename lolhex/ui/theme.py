@@ -28,10 +28,7 @@ ACCENT = "#c8aa6e"
 ACCENT_DARK = "#b08f52"
 ACCENT_BRIGHT = "#f0d68a"
 GOOD = "#5fd38d"
-BAD = "#ff7a6b"
-OK_BLUE = "#62a8ff"
 LINK_BLUE = "#72b8ff"
-PRISMATIC = "#c89bff"
 
 # 有的 Win10（精简系统、英文系统）界面字体是宋体或没有中文的 Segoe UI，所以写死顺序
 FONTS = ("Microsoft YaHei UI", "Microsoft YaHei", "Microsoft JhengHei UI", "Segoe UI")
@@ -61,9 +58,10 @@ SCROLLBAR_QSS = (
 _QSS = """
 QMainWindow#main, QDialog { background: %(BG)s; color: %(TEXT)s; }
 QMainWindow#main QWidget, QDialog QWidget, QMenu#tray { font-family: %(FONTS)s; font-size: 13px; color: %(TEXT)s; }
-QMainWindow#main QWidget#page, QMainWindow#main QScrollArea, QMainWindow#main QWidget#qt_scrollarea_viewport { background: transparent; }
+QMainWindow#main QWidget#page, QMainWindow#main QScrollArea, QMainWindow#main QWidget#qt_scrollarea_viewport,
+QDialog QWidget#page, QDialog QScrollArea, QDialog QWidget#qt_scrollarea_viewport { background: transparent; }
 QMainWindow#main QLabel, QDialog QLabel, QMainWindow#main QCheckBox { color: %(TEXT)s; background: transparent; }
-QMainWindow#main QLabel[muted="true"] { color: %(MUTED)s; }
+QMainWindow#main QLabel[muted="true"], QDialog QLabel[muted="true"] { color: %(MUTED)s; }
 QMainWindow#main QLabel[field="true"] { color: #b2c0d6; font-weight: 600; }
 QMainWindow#main QLabel#versionPill {
     color: %(ACCENT_BRIGHT)s; background: rgba(200, 170, 110, 0.14); border: 1px solid rgba(200, 170, 110, 0.42);
@@ -75,7 +73,7 @@ QMainWindow#main QLabel#offerAdvice {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d1a14, stop:0.45 #151d2b, stop:1 #101723);
     border: 1px solid %(GOLD_DIM)s; border-radius: 9px; padding: 8px 12px; color: %(IVORY)s; }
 
-QMainWindow#main QFrame#card {
+QDialog QFrame#helpCard {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141d2c, stop:1 %(CARD)s);
     border: 1px solid %(LINE)s; border-radius: 10px; }
 QMainWindow#main QFrame#statusCard {
@@ -122,17 +120,25 @@ QMainWindow#main QPushButton[primary="true"]:hover, QDialog QPushButton:default:
     border-color: %(ACCENT_BRIGHT)s; color: #fff3c7; }
 QMainWindow#main QPushButton[primary="true"]:pressed, QDialog QPushButton:default:pressed {
     background: #1e180d; border-color: %(ACCENT_DARK)s; }
-QMainWindow#main QPushButton[primary="true"]:disabled {
+QMainWindow#main QPushButton[primary="true"]:disabled, QDialog QPushButton:default:disabled {
     background: #232018; border-color: #4b402a; color: #7e7054; }
 QMainWindow#main QPushButton[ghost="true"] {
     background: rgba(20, 29, 44, 0.72); color: #b2c0d6; border: 1px solid #26344a; }
 QMainWindow#main QPushButton[ghost="true"]:hover {
     color: %(ACCENT_BRIGHT)s; border-color: %(ACCENT)s; background: rgba(200, 170, 110, 0.10); }
+QMainWindow#main QPushButton[ghost="true"]:pressed {
+    background: rgba(14, 21, 33, 0.92); border-color: %(ACCENT_DARK)s; color: %(IVORY)s; }
+QMainWindow#main QPushButton[ghost="true"]:disabled {
+    background: #111620; color: #5b677a; border-color: %(LINE)s; }
 QMainWindow#main QPushButton[chip="true"] {
     background: rgba(200, 170, 110, 0.10); color: %(ACCENT_BRIGHT)s;
     border: 1px solid rgba(200, 170, 110, 0.36); border-radius: 10px; padding: 2px 10px; min-height: 16px; }
 QMainWindow#main QPushButton[chip="true"]:hover {
     background: rgba(200, 170, 110, 0.22); border-color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QPushButton[chip="true"]:pressed {
+    background: rgba(200, 170, 110, 0.30); border-color: %(ACCENT_DARK)s; color: #fff3c7; }
+QMainWindow#main QPushButton[chip="true"]:disabled {
+    background: #121822; color: #5b677a; border-color: %(LINE)s; }
 QDialog QPushButton { min-width: 64px; }
 
 QMainWindow#main QLineEdit, QMainWindow#main QComboBox, QDialog QLineEdit {
@@ -158,13 +164,19 @@ QMainWindow#main QComboBox QAbstractItemView::item:selected, QListView#heroPopup
 
 QMainWindow#main QCheckBox { spacing: 8px; }
 QMainWindow#main QCheckBox:hover { color: %(IVORY)s; }
+QMainWindow#main QCheckBox:pressed { color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QCheckBox:disabled { color: #5b677a; }
 QMainWindow#main QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid #364863; border-radius: 4px; background: %(INPUT_BG)s; }
 QMainWindow#main QCheckBox::indicator:hover { border-color: %(ACCENT)s; background: #111926; }
+QMainWindow#main QCheckBox::indicator:pressed { border-color: %(ACCENT_BRIGHT)s; background: #162235; }
 QMainWindow#main QCheckBox::indicator:checked {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #dfc07c, stop:1 #b3914f);
     border-color: %(ACCENT)s; image: url("%(CHECK)s"); }
 QMainWindow#main QCheckBox::indicator:checked:hover { border-color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QCheckBox::indicator:checked:pressed { border-color: %(ACCENT_DARK)s; }
 QMainWindow#main QCheckBox::indicator:disabled { background: #121822; border-color: %(LINE)s; }
+QMainWindow#main QCheckBox::indicator:checked:disabled {
+    background: #3d3525; border-color: #4f4531; image: url("%(CHECK)s"); }
 
 QMainWindow#main QTabWidget::pane {
     border: 1px solid %(LINE)s; border-radius: 10px;
@@ -185,21 +197,34 @@ QMainWindow#main QProgressBar {
     background: #0a0f18; border: 1px solid #24334a; border-radius: 8px;
     color: %(IVORY)s; text-align: center; font-size: 12px; }
 QMainWindow#main QProgressBar::chunk {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ac8b9, stop:0.6 #5fd38d, stop:1 #e7c35a);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #12545c, stop:0.6 #185e49, stop:1 #6e5525);
     border-radius: 7px; }
 
-QMainWindow#main QScrollBar:vertical, QListView#heroPopup QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QMainWindow#main QScrollBar:horizontal, QListView#heroPopup QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-QMainWindow#main QScrollBar::handle, QListView#heroPopup QScrollBar::handle { background: #27364d; border-radius: 3px; }
-QMainWindow#main QScrollBar::handle:vertical, QListView#heroPopup QScrollBar::handle:vertical { min-height: 28px; }
-QMainWindow#main QScrollBar::handle:horizontal, QListView#heroPopup QScrollBar::handle:horizontal { min-width: 28px; }
-QMainWindow#main QScrollBar::handle:hover, QListView#heroPopup QScrollBar::handle:hover { background: %(ACCENT)s; }
+QMainWindow#main QScrollBar:vertical, QDialog QScrollBar:vertical, QListView#heroPopup QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QMainWindow#main QScrollBar:horizontal, QDialog QScrollBar:horizontal, QListView#heroPopup QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QMainWindow#main QScrollBar::handle, QDialog QScrollBar::handle, QListView#heroPopup QScrollBar::handle { background: #27364d; border-radius: 3px; }
+QMainWindow#main QScrollBar::handle:vertical, QDialog QScrollBar::handle:vertical, QListView#heroPopup QScrollBar::handle:vertical { min-height: 28px; }
+QMainWindow#main QScrollBar::handle:horizontal, QDialog QScrollBar::handle:horizontal, QListView#heroPopup QScrollBar::handle:horizontal { min-width: 28px; }
+QMainWindow#main QScrollBar::handle:hover, QDialog QScrollBar::handle:hover, QListView#heroPopup QScrollBar::handle:hover { background: %(ACCENT)s; }
 QMainWindow#main QScrollBar::add-line, QMainWindow#main QScrollBar::sub-line,
+QDialog QScrollBar::add-line, QDialog QScrollBar::sub-line,
 QListView#heroPopup QScrollBar::add-line, QListView#heroPopup QScrollBar::sub-line { width: 0; height: 0; }
 QMainWindow#main QScrollBar::add-page, QMainWindow#main QScrollBar::sub-page,
+QDialog QScrollBar::add-page, QDialog QScrollBar::sub-page,
 QListView#heroPopup QScrollBar::add-page, QListView#heroPopup QScrollBar::sub-page { background: transparent; }
 
-QMainWindow#main QAbstractScrollArea::corner { background: transparent; }
+QMainWindow#main QAbstractScrollArea::corner, QDialog QAbstractScrollArea::corner { background: transparent; }
+
+QMainWindow#main QMenu, QDialog QMenu {
+    background: #0f1623; color: %(TEXT)s; border: 1px solid %(GOLD_DIM)s; padding: 5px; }
+QMainWindow#main QMenu::item, QDialog QMenu::item {
+    padding: 6px 22px 6px 14px; border-radius: 4px; color: %(TEXT)s; }
+QMainWindow#main QMenu::item:selected, QDialog QMenu::item:selected {
+    background: rgba(200, 170, 110, 0.20); color: %(ACCENT_BRIGHT)s; }
+QMainWindow#main QMenu::item:disabled, QDialog QMenu::item:disabled {
+    color: #5b677a; background: transparent; }
+QMainWindow#main QMenu::separator, QDialog QMenu::separator {
+    height: 1px; background: %(LINE)s; margin: 5px 8px; }
 
 QMainWindow#main QToolTip, QDialog QToolTip, QMenu#tray QToolTip, QListView#heroPopup QToolTip {
     background: #121a28; color: %(IVORY)s; border: 1px solid %(GOLD_DIM)s;
@@ -208,6 +233,7 @@ QMainWindow#main QToolTip, QDialog QToolTip, QMenu#tray QToolTip, QListView#hero
 QMenu#tray { background: #0f1623; color: %(TEXT)s; border: 1px solid %(GOLD_DIM)s; padding: 5px; }
 QMenu#tray::item { padding: 7px 26px 7px 30px; border-radius: 4px; }
 QMenu#tray::item:selected { background: rgba(200, 170, 110, 0.20); color: %(ACCENT_BRIGHT)s; }
+QMenu#tray::item:disabled { color: #5b677a; background: transparent; }
 QMenu#tray::separator { height: 1px; background: %(LINE)s; margin: 5px 8px; }
 QMenu#tray::indicator { width: 14px; height: 14px; left: 9px; border: 1px solid #364863; border-radius: 3px; background: %(INPUT_BG)s; }
 QMenu#tray::indicator:checked {
@@ -227,7 +253,7 @@ def stylesheet() -> str:
 
 
 def palette() -> QPalette:
-    """样式表没管到的地方（链接、选中文字、占位字、原生对话框底色）也用同一套暗金深色。"""
+    """样式表没管到的地方（链接、选中文字、占位字、禁用态、立体边线与原生对话框底色）也用同一套暗金深色。"""
     p = QStyleFactory.create("Fusion").standardPalette()
     for role, color in (
         (QPalette.Window, BG),
@@ -240,6 +266,11 @@ def palette() -> QPalette:
         (QPalette.Button, ELEVATED),
         (QPalette.ButtonText, TEXT),
         (QPalette.BrightText, IVORY),
+        (QPalette.Light, "#243248"),
+        (QPalette.Midlight, "#1a2538"),
+        (QPalette.Mid, CARD),
+        (QPalette.Dark, "#090d14"),
+        (QPalette.Shadow, "#05070c"),
         (QPalette.Highlight, ACCENT),
         (QPalette.HighlightedText, "#0a0f18"),
         (QPalette.Accent, ACCENT),
@@ -248,6 +279,17 @@ def palette() -> QPalette:
         (QPalette.PlaceholderText, "#78879e"),
     ):
         p.setColor(role, QColor(color))
+    for role, color in (
+        (QPalette.WindowText, "#5b677a"),
+        (QPalette.Text, "#5b677a"),
+        (QPalette.ButtonText, "#5b677a"),
+        (QPalette.PlaceholderText, "#455164"),
+        (QPalette.Button, "#111620"),
+        (QPalette.Base, "#0c111a"),
+        (QPalette.Highlight, "#2a364a"),
+        (QPalette.HighlightedText, "#7a879b"),
+    ):
+        p.setColor(QPalette.Disabled, role, QColor(color))
     return p
 
 
