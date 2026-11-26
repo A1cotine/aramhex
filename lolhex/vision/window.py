@@ -16,6 +16,50 @@ CLIENT_CLASS = "RCLIENT"
 
 IS_WINDOWS = sys.platform == "win32"
 
+_REAL_CTYPES = ctypes
+_WIN_DLL_TYPE = getattr(ctypes, "WinDLL", None)
+_CONFIGURED_USER32: set[int] = set()
+
+
+def _configure_user32(u) -> None:
+    """仅为真实 WinDLL 设置 64 位 HWND/BOOL 签名，绝不修改测试注入的 mock 对象。"""
+    if _WIN_DLL_TYPE is None or not isinstance(u, _WIN_DLL_TYPE):
+        return
+    uid = id(u)
+    if uid in _CONFIGURED_USER32:
+        return
+    specs = (
+        ("FindWindowW", (wintypes.LPCWSTR, wintypes.LPCWSTR), wintypes.HWND),
+        ("GetForegroundWindow", (), wintypes.HWND),
+        ("SetForegroundWindow", (wintypes.HWND,), wintypes.BOOL),
+        ("IsWindow", (wintypes.HWND,), wintypes.BOOL),
+        ("IsIconic", (wintypes.HWND,), wintypes.BOOL),
+        ("IsWindowVisible", (wintypes.HWND,), wintypes.BOOL),
+        ("GetClientRect", (wintypes.HWND, _REAL_CTYPES.POINTER(wintypes.RECT)), wintypes.BOOL),
+        ("GetWindowRect", (wintypes.HWND, _REAL_CTYPES.POINTER(wintypes.RECT)), wintypes.BOOL),
+        ("ClientToScreen", (wintypes.HWND, _REAL_CTYPES.POINTER(wintypes.POINT)), wintypes.BOOL),
+        ("SetWindowPos", (wintypes.HWND, wintypes.HWND, _REAL_CTYPES.c_int, _REAL_CTYPES.c_int,
+                          _REAL_CTYPES.c_int, _REAL_CTYPES.c_int, wintypes.UINT), wintypes.BOOL),
+        ("GetClassNameW", (wintypes.HWND, wintypes.LPWSTR, _REAL_CTYPES.c_int), _REAL_CTYPES.c_int),
+        ("GetWindowThreadProcessId", (wintypes.HWND, _REAL_CTYPES.POINTER(wintypes.DWORD)), wintypes.DWORD),
+        ("GetCursorPos", (_REAL_CTYPES.POINTER(wintypes.POINT),), wintypes.BOOL),
+        ("GetAsyncKeyState", (_REAL_CTYPES.c_int,), wintypes.SHORT),
+    )
+    for name, argtypes, restype in specs:
+        try:
+            fn = getattr(u, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except (AttributeError, OSError):
+            pass
+    _CONFIGURED_USER32.add(uid)
+
+
+def _user32():
+    u = ctypes.windll.user32
+    _configure_user32(u)
+    return u
+
 
 @dataclass(frozen=True)
 class Rect:
@@ -48,7 +92,7 @@ def enable_dpi_awareness() -> None:
 def _find(cls: str | None, title: str | None) -> int:
     if not IS_WINDOWS:
         return 0
-    return ctypes.windll.user32.FindWindowW(cls, title) or 0
+    return int(_user32().FindWindowW(cls, title) or 0)
 
 
 def find_game_window() -> int:
@@ -62,14 +106,15 @@ def find_client_window() -> int:
 def client_rect(hwnd: int) -> Rect | None:
     if not IS_WINDOWS or not hwnd:
         return None
-    u = ctypes.windll.user32
+    u = _user32()
     if u.IsIconic(hwnd) or not u.IsWindowVisible(hwnd):
         return None
     rc = wintypes.RECT()
     if not u.GetClientRect(hwnd, ctypes.byref(rc)):
         return None
     pt = wintypes.POINT(0, 0)
-    u.ClientToScreen(hwnd, ctypes.byref(pt))
+    if not u.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
     w, h = rc.right - rc.left, rc.bottom - rc.top
     if w < 200 or h < 150:
         return None
@@ -81,7 +126,7 @@ def window_rect(hwnd: int) -> Rect | None:
     if not IS_WINDOWS or not hwnd:
         return None
     rc = wintypes.RECT()
-    if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+    if not _user32().GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
         return None
     return Rect(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
 
@@ -90,7 +135,7 @@ def set_window_rect(hwnd: int, r: Rect) -> None:
     """按物理像素摆放窗口（和截图同一套坐标），不改前后顺序、不抢焦点。"""
     if IS_WINDOWS and hwnd:
         # 0x0004 SWP_NOZORDER | 0x0010 SWP_NOACTIVATE | 0x0200 SWP_NOOWNERZORDER
-        ctypes.windll.user32.SetWindowPos(wintypes.HWND(hwnd), None, r.left, r.top, r.width, r.height, 0x0214)
+        _user32().SetWindowPos(wintypes.HWND(hwnd), None, r.left, r.top, r.width, r.height, 0x0214)
 
 
 def dpi_info(hwnd: int = 0) -> str:
@@ -197,7 +242,7 @@ def watch_foreground() -> None:
     if not IS_WINDOWS or _fg_hook is not None:
         return
     try:
-        u = ctypes.windll.user32
+        u = _user32()
         proc = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
                                   wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
         cb = proc(lambda _h, _ev, hwnd, *_: _on_foreground(hwnd))
@@ -214,11 +259,12 @@ def watch_foreground() -> None:
 def is_foreground(hwnd: int) -> bool:
     if not IS_WINDOWS or not hwnd:
         return False
-    fg = ctypes.windll.user32.GetForegroundWindow()
+    u = _user32()
+    fg = u.GetForegroundWindow() or 0
     if fg not in _companions:
         _on_foreground(fg)
         return fg == hwnd
-    if ctypes.windll.user32.IsIconic(hwnd):
+    if u.IsIconic(hwnd):
         return False
     from .. import cloud
     # 不知道点浮窗之前是哪个窗口时先不画（宁可少画一会儿，不画到别的程序上）
@@ -254,8 +300,8 @@ def give_focus(hwnd: int) -> None:
     所以要在点了浮窗、浮窗刚被激活之后调用。不发送任何按键或鼠标。"""
     if not IS_WINDOWS or not hwnd:
         return
-    u = ctypes.windll.user32
-    if u.IsWindow(hwnd) and not u.IsIconic(hwnd) and u.GetForegroundWindow() != hwnd:
+    u = _user32()
+    if u.IsWindow(hwnd) and not u.IsIconic(hwnd) and (u.GetForegroundWindow() or 0) != hwnd:
         u.SetForegroundWindow(hwnd)
 
 
@@ -263,7 +309,7 @@ def describe(hwnd: int) -> str:
     """日志用：窗口类名，是本程序的窗口时注明。"""
     if not IS_WINDOWS or not hwnd:
         return str(hwnd or "无")
-    u = ctypes.windll.user32
+    u = _user32()
     buf = ctypes.create_unicode_buffer(128)
     u.GetClassNameW(hwnd, buf, 128)
     pid = wintypes.DWORD()
@@ -277,7 +323,7 @@ def foreground_window() -> int:
     """现在的前台窗口；不是 Windows 为 0。"""
     if not IS_WINDOWS:
         return 0
-    return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    return int(_user32().GetForegroundWindow() or 0)
 
 
 def set_no_activate(hwnd: int, on: bool) -> bool:
@@ -286,7 +332,7 @@ def set_no_activate(hwnd: int, on: bool) -> bool:
     if not IS_WINDOWS or not hwnd:
         return False
     try:
-        u = ctypes.windll.user32
+        u = _user32()
         if not u.IsWindow(hwnd):  # 窗口没了读出来是 0，会被当成「已清掉」
             return False
         get = getattr(u, "GetWindowLongPtrW", None) or u.GetWindowLongW
@@ -307,12 +353,12 @@ def left_button_clicked() -> bool:
     """自上次调用以来左键是否按下过（GetAsyncKeyState 低位），只读输入状态。"""
     if not IS_WINDOWS:
         return False
-    return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x0001)
+    return bool(_user32().GetAsyncKeyState(0x01) & 0x0001)
 
 
 def cursor_pos() -> tuple[int, int]:
     if not IS_WINDOWS:
         return (0, 0)
     pt = wintypes.POINT()
-    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    _user32().GetCursorPos(ctypes.byref(pt))
     return pt.x, pt.y

@@ -10,17 +10,38 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from types import SimpleNamespace
 
 import numpy as np
 
+from .. import cloud
+
 log = logging.getLogger(__name__)
+# 当短边小于 det limit_side_len（默认 736）且按 min 模式等比放大后长边超过此值时（如选人 707x59 称号条
+# 会被放大 12.5 倍成 8832x736），临时改用 max 模式保持 1:1 原分辨率检测；正常游戏整块画面（如 972x540、1459x810）不受影响。
+NARROW_DET_MAX_LONG = 1600
+
+
+def _pkg_version(package: str) -> str:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        try:
+            mod = importlib.import_module(package)
+            ver = getattr(mod, "__version__", None)
+            if ver:
+                return str(ver)
+        except Exception:
+            pass
+        return "unknown"
 
 
 @dataclass
@@ -54,6 +75,7 @@ class ReadPlan:
 class OCR:
     _inst = None
     _inst_lock = threading.Lock()
+    supports_select = True
 
     def __init__(self):
         from rapidocr import RapidOCR
@@ -61,12 +83,7 @@ class OCR:
         params = dict(THREADS)
         self._engine = RapidOCR(params=params)
         self._lock = threading.Lock()
-        versions = []
-        for package in ("rapidocr", "onnxruntime"):
-            try:
-                versions.append(f"{package}={version(package)}")
-            except PackageNotFoundError:
-                versions.append(f"{package}=unknown")
+        versions = [f"{package}={_pkg_version(package)}" for package in ("rapidocr", "onnxruntime")]
         sessions = []
         for name in ("text_det", "text_rec"):
             session = getattr(getattr(getattr(self._engine, name, None), "session", None), "session", None)
@@ -95,13 +112,41 @@ class OCR:
                 cls._inst = cls()
             return cls._inst
 
+    @contextmanager
+    def _det_limit_guard(self, img: np.ndarray):
+        """防止极细长小图（如选人卡片条带、预热图）在 det_limit=min/736 下被放大十几倍。"""
+        text_det = getattr(self._engine, "text_det", None)
+        orig_type = getattr(text_det, "limit_type", None)
+        limit_side = getattr(text_det, "limit_side_len", None)
+        switched = False
+        if (cloud.feature("narrow_det_guard") and orig_type == "min"
+                and isinstance(limit_side, (int, float)) and limit_side > 0
+                and isinstance(img, np.ndarray) and img.ndim >= 2):
+            h, w = int(img.shape[0]), int(img.shape[1])
+            short, long = min(h, w), max(h, w)
+            if 0 < short < limit_side and long * (limit_side / short) > NARROW_DET_MAX_LONG:
+                text_det.limit_type = "max"
+                switched = True
+        try:
+            yield switched
+        finally:
+            if switched:
+                text_det.limit_type = orig_type
+
     def detect(self, img: np.ndarray) -> list[TextLine]:
         started = time.perf_counter()
         with self._lock:
             acquired = time.perf_counter()
-            r = self._engine(img, use_det=True, use_cls=False, use_rec=True)
+            with self._det_limit_guard(img):
+                r = self._engine(img, use_det=True, use_cls=False, use_rec=True)
         finished = time.perf_counter()
-        self._profile("整块", img, r, started, acquired, finished)
+        prof = r
+        stages = getattr(r, "elapse_list", None)
+        txts = getattr(r, "txts", None)
+        if not txts and not (isinstance(stages, (list, tuple)) and len(stages) >= 3 and stages[0] is not None):
+            # RapidOCR 0 框早退不回填 elapse_list，此时执行耗时全部属于检测阶段。
+            prof = SimpleNamespace(txts=txts, elapse_list=[max(0.0, finished - acquired), None, 0.0])
+        self._profile("整块", img, prof, started, acquired, finished)
         lines = []
         if r is None or getattr(r, "boxes", None) is None or getattr(r, "txts", None) is None:
             return lines
@@ -130,10 +175,12 @@ class OCR:
         from rapidocr.utils.process_img import map_boxes_to_original
         original = self._engine.load_img(img)
         prepared, record = self._engine.preprocess_img(original)
+        t0 = time.perf_counter()
         try:
-            crops, detected = self._engine.detect_and_crop(prepared, record)
+            with self._det_limit_guard(prepared):
+                crops, detected = self._engine.detect_and_crop(prepared, record)
         except RapidOCRError:  # Empty detection, as in RapidOCR.run_ocr_steps.
-            return [], [], 0.0
+            return [], [], time.perf_counter() - t0
         boxes = map_boxes_to_original(np.array(detected.boxes, copy=True), record, *original.shape[:2])
         return list(boxes), crops, detected.elapse
 
@@ -144,14 +191,18 @@ class OCR:
         except RapidOCRError:
             return None
 
-    def detect_prioritized(self, img, prioritize, accept):
+    def detect_prioritized(self, img, prioritize, accept, *, select=None):
         """Detect once; try likely titles, otherwise recognize every remaining crop.
 
         Candidate failure never means absence. Each detected crop is recognized at
         most once, fallback restores original detector order, and the same engine
         lock/thread limits cover both stages. Other OCR callers retain detect().
+        When ``select`` returns a valid subset of indices, fallback only recognizes
+        those indices (plus any already-decoded indices); any error or invalid
+        value falls back to recognizing every crop.
         """
         required = ("load_img", "preprocess_img", "detect_and_crop", "recognize_txt")
+        self.last_full_timing = None
         if not all(callable(getattr(self._engine, name, None)) for name in required):
             lines = self.detect(img)
             return lines, {"detected": len(lines), "recognized": len(lines), "early": False}
@@ -210,8 +261,20 @@ class OCR:
                     result, early = lines, len(decoded) < len(crops)
                     break
             if result is None:
-                result = read(list(range(len(crops))))
+                target = None
+                if callable(select):
+                    try:
+                        chosen = select(boxes)
+                        if (isinstance(chosen, (tuple, list))
+                                and all(type(i) is int and 0 <= i < len(crops) for i in chosen)
+                                and len(set(chosen)) == len(chosen)):
+                            target = sorted(set(chosen) | decoded.keys())
+                    except Exception:
+                        target = None  # Optional filter must not suppress normal recognition.
+                        log.debug("整块候选过滤失败，继续完整认字", exc_info=True)
+                result = read(list(range(len(crops))) if target is None else target)
             stats = {"detected": len(boxes), "recognized": len(decoded), "early": early}
+            self.last_full_timing = {"det_s": float(det_s or 0.0), "rec_s": float(rec_s or 0.0)}
         finished = time.perf_counter()
         self._profile("整块", img, SimpleNamespace(txts=[x.text for x in result], elapse_list=[det_s, None, rec_s]),
                       started, acquired, finished)

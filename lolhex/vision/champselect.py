@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import cv2
 import numpy as np
@@ -65,10 +66,14 @@ class Memo:
     ROWS = 24    # 缩略图行高；宽按原比例，最多 8 倍
     TOL = 12.0   # 逐像素差 99 分位在这以内算没变（换一个字也有 90 以上，截图噪声约 1）
     LIMIT = 200  # 一种尺寸约 20 个位置；超过就是窗口大小换过很多次
+    MISS_RETRIES = 3     # 静止画面连续未命中达到该次数后进入短暂冷却，避免空槽/大厅反复空转
+    MISS_COOLDOWN = 3.0  # 静止未命中冷却秒数，到期后再复查；0 表示关闭冷却退避
 
-    def __init__(self):
+    def __init__(self, miss_retries: int | None = None, miss_cooldown: float | None = None):
         self._d: dict = {}
         self.seen = {}  # 诊断日志用：同样的情况只记一次
+        self.miss_retries = self.MISS_RETRIES if miss_retries is None else miss_retries
+        self.miss_cooldown = self.MISS_COOLDOWN if miss_cooldown is None else miss_cooldown
 
     def _sig(self, crop):
         h, w = crop.shape[:2]
@@ -82,12 +87,25 @@ class Memo:
         key = (key, crop.shape)
         hit = self._d.get(key)
         same = hit is not None and float(np.percentile(np.abs(hit[0] - sig), 99)) < self.TOL
-        if same and hit[2] and (keep is None or keep(hit[1])):
-            return hit[1]
+        now = time.monotonic()
+        if same:
+            if hit[2] and (keep is None or keep(hit[1])):
+                return hit[1]
+            if hit[4] > now:
+                return hit[1]
         val = fn(crop)
+        ok = keep is None or bool(keep(val))
+        if ok:
+            miss_count, miss_until = 0, 0.0
+        else:
+            miss_count = (hit[3] + 1) if same else 1
+            if self.miss_cooldown > 0 and self.miss_retries > 0 and miss_count >= self.miss_retries:
+                miss_until = now + self.miss_cooldown
+            else:
+                miss_until = 0.0
         if len(self._d) >= self.LIMIT and key not in self._d:
             self._d.clear()  # 选人中途反复拖窗口大小：每个尺寸一套缓存，到上限就从头存
-        self._d[key] = (sig, val, same)  # 和上次画面一样才算静止，下次可以直接复用
+        self._d[key] = (sig, val, same, miss_count, miss_until)  # 和上次画面一样才算静止，下次可以直接复用
         return val
 
 
@@ -251,7 +269,7 @@ def read(img, bank: IconBank, origin: tuple[int, int] = (0, 0), name_reader=None
                     hid = memo(("name", i), img[ny0:ny1, nx0:nx1], name_reader, bool)
                     score = 1.0 if hid else 0.0
             if hid is None:
-                m = memo((kind, i), img[y0:y1, x0:x1], bank.classify)
+                m = memo((kind, i), img[y0:y1, x0:x1], bank.classify, lambda r: r.sure)
                 hid, score = m.hero_id, m.score
             if hid:
                 found.append({"slot": i, "hero_id": hid, "score": round(score, 3),
